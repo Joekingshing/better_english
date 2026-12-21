@@ -17,7 +17,7 @@ Pre-send guidance on a **Prompt Draft** that checks grammar, supplies English eq
 _Avoid_: Spellcheck, autocomplete, translation
 
 **Selection Lookup**:
-An on-demand Chinese and/or English explanation of a word or sentence highlighted by the user while reading a **Coding Agent** session.
+A concise Chinese explanation of the English word, phrase, or sentence the user highlights while reading a **Coding Agent** session, shown automatically next to the highlight without taking focus away from the terminal.
 _Avoid_: Dictionary, global translator, hover tooltip
 
 **Coach Backend**:
