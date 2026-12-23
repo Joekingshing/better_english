@@ -1,20 +1,26 @@
+pub mod cache;
 pub mod diff;
 pub mod lookup;
 pub mod parser;
 pub mod prompt;
 pub mod protection;
+pub mod resilience;
 
+use crate::engine::cache::{CoachCacheKey, EngineCaches};
 use crate::engine::diff::compute_rewrite_segments;
 use crate::engine::parser::{
     CoachStreamEvent, FinalParseError, IncrementalCoachParser, ParsedCoachResponse,
 };
 use crate::engine::prompt::{
     build_prompt_coaching_user_message, build_prompt_coaching_user_message_with_repair_hint,
-    estimate_prompt_coaching_max_tokens, prompt_coaching_schema, SYSTEM_PROMPT_V1,
+    estimate_prompt_coaching_max_tokens, prompt_coaching_schema, PROMPT_VERSION, SYSTEM_PROMPT_V1,
 };
 use crate::engine::protection::{
     check_tier2_placeholders, is_tier1_short_circuit, mask_tier2, replace_placeholders_for_preview,
     restore_tier2_blocks, verify_tier3_tokens,
+};
+use crate::engine::resilience::{
+    should_auto_retry_provider_error, sleep_backoff_cancellable, RetryBudget,
 };
 use crate::provider::{CoachProvider, CoachTask, CompletionRequest, ProviderError};
 use crate::ws::protocol::{CoachStatus, RequestLane, ServerFrame, TimingMs};
@@ -24,11 +30,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const PROMPT_COACHING_TEMPERATURE: f32 = 0.2;
-const MAX_SILENT_RETRIES: usize = 1;
 
 pub struct CoachEngine {
     provider: Option<Arc<dyn CoachProvider>>,
     unconfigured_error: Option<ProviderError>,
+    caches: EngineCaches,
 }
 
 impl CoachEngine {
@@ -36,6 +42,7 @@ impl CoachEngine {
         Self {
             provider: Some(provider),
             unconfigured_error: None,
+            caches: EngineCaches::new(),
         }
     }
 
@@ -43,7 +50,12 @@ impl CoachEngine {
         Self {
             provider: None,
             unconfigured_error: Some(ProviderError::setup_required(reason, hint)),
+            caches: EngineCaches::new(),
         }
+    }
+
+    pub fn clear_caches(&self) {
+        self.caches.clear_all();
     }
 
     pub async fn warm_up(&self) {
@@ -120,8 +132,37 @@ impl CoachEngine {
 
         let started = Instant::now();
         let mask_result = mask_tier2(draft);
+        let cache_key = CoachCacheKey::new(
+            provider.backend_name(),
+            provider.model_name(),
+            PROMPT_VERSION,
+            &mask_result.masked_draft,
+        );
 
-        let mut retries_used: usize = 0;
+        if !bypass_cache {
+            if let Some(cached_parsed) = self.caches.get_coach(&cache_key) {
+                let _ = event_tx
+                    .send(ServerFrame::CoachStatus {
+                        request_id,
+                        status: cached_parsed.status,
+                    })
+                    .await;
+                let elapsed = started.elapsed().as_millis() as u64;
+                emit_coach_done(
+                    &event_tx,
+                    request_id,
+                    cached_parsed,
+                    &mask_result,
+                    started,
+                    Some(elapsed),
+                    true,
+                )
+                .await;
+                return;
+            }
+        }
+
+        let mut retry_budget = RetryBudget::new(provider.timeouts().total_ms);
         let mut repair_hint: Option<String> = None;
         let mut emitted_any_stream_frame = false;
         let mut fallback_parsed: Option<ParsedCoachResponse> = None;
@@ -148,6 +189,7 @@ impl CoachEngine {
                 max_tokens: estimate_prompt_coaching_max_tokens(&mask_result.masked_draft),
                 json_schema_name: "prompt_coaching_v1",
                 json_schema: prompt_coaching_schema(),
+                total_deadline: Some(retry_budget.total_deadline()),
             };
 
             let (chunk_tx, mut chunk_rx) = mpsc::channel::<String>(64);
@@ -161,14 +203,18 @@ impl CoachEngine {
 
             let mut parser = IncrementalCoachParser::with_blocks(mask_result.blocks.clone());
             let suppress_stream_events = emitted_any_stream_frame;
+            let mut attempt_saw_first_token = false;
 
             while let Some(chunk) = chunk_rx.recv().await {
                 if cancel.is_cancelled() {
                     provider_task.abort();
                     return;
                 }
-                if first_ttft_ms.is_none() && !chunk.trim().is_empty() {
-                    first_ttft_ms = Some(started.elapsed().as_millis() as u64);
+                if !chunk.trim().is_empty() {
+                    attempt_saw_first_token = true;
+                    if first_ttft_ms.is_none() {
+                        first_ttft_ms = Some(started.elapsed().as_millis() as u64);
+                    }
                 }
                 let events = parser.push_chunk(&chunk);
                 if suppress_stream_events {
@@ -228,24 +274,41 @@ impl CoachEngine {
                         &mask_result,
                         started,
                         first_ttft_ms,
+                        false,
                     )
                     .await;
                     return;
+                }
+                if retry_budget.can_retry()
+                    && should_auto_retry_provider_error(&err, attempt_saw_first_token)
+                {
+                    if let Some(backoff) = retry_budget.next_transient_backoff() {
+                        retry_budget.consume_retry();
+                        if !sleep_backoff_cancellable(backoff, &cancel).await {
+                            return;
+                        }
+                        continue;
+                    }
                 }
                 break Some(err);
             }
 
             match parser.finish() {
                 Ok(parsed) => {
-                    if parsed.status == CoachStatus::Rewrite && retries_used < MAX_SILENT_RETRIES {
-                        if let Some(hint) =
-                            check_tier2_placeholders(&parsed.rewrite, &mask_result.blocks)
-                        {
-                            retries_used += 1;
+                    let placeholder_issue = if parsed.status == CoachStatus::Rewrite {
+                        check_tier2_placeholders(&parsed.rewrite, &mask_result.blocks)
+                    } else {
+                        None
+                    };
+                    if let Some(hint) = placeholder_issue {
+                        if retry_budget.consume_retry() {
                             fallback_parsed = Some(parsed);
                             repair_hint = Some(hint);
                             continue;
                         }
+                    } else {
+                        // Cache only valid, non-degraded responses strictly in memory.
+                        self.caches.put_coach(cache_key.clone(), parsed.clone());
                     }
 
                     emit_coach_done(
@@ -255,6 +318,7 @@ impl CoachEngine {
                         &mask_result,
                         started,
                         first_ttft_ms,
+                        false,
                     )
                     .await;
                     return;
@@ -268,12 +332,12 @@ impl CoachEngine {
                             &mask_result,
                             started,
                             first_ttft_ms,
+                            false,
                         )
                         .await;
                         return;
                     }
-                    if provider.supports_blank_json_retry() && retries_used < MAX_SILENT_RETRIES {
-                        retries_used += 1;
+                    if provider.supports_blank_json_retry() && retry_budget.consume_retry() {
                         continue;
                     }
                     break Some(ProviderError::transient(
@@ -291,12 +355,12 @@ impl CoachEngine {
                             &mask_result,
                             started,
                             first_ttft_ms,
+                            false,
                         )
                         .await;
                         return;
                     }
-                    if provider.supports_blank_json_retry() && retries_used < MAX_SILENT_RETRIES {
-                        retries_used += 1;
+                    if provider.supports_blank_json_retry() && retry_budget.consume_retry() {
                         continue;
                     }
                     break Some(ProviderError::transient(
@@ -323,6 +387,7 @@ async fn emit_coach_done(
     mask_result: &crate::engine::protection::Tier2MaskResult,
     started: Instant,
     first_ttft_ms: Option<u64>,
+    cached: bool,
 ) {
     let total_ms = started.elapsed().as_millis() as u64;
     let ttft = first_ttft_ms.unwrap_or(total_ms);
@@ -374,7 +439,7 @@ async fn emit_coach_done(
             chips,
             notes,
             token_warnings,
-            cached: false,
+            cached,
             timing_ms: TimingMs {
                 ttft,
                 total: total_ms,

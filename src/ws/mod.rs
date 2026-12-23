@@ -9,12 +9,15 @@ use crate::config::state::{PersistedState, UiState};
 use crate::config::watcher::{spawn_config_watcher, DEFAULT_RELOAD_DEBOUNCE};
 use crate::daemon::update_check::{check_latest_release_if_due, compute_lifecycle_badges};
 use crate::engine::lookup::LookupInput;
+use crate::engine::resilience::{
+    format_rail_fix_detail, now_epoch_ms, DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+};
 use crate::engine::CoachEngine;
 use crate::provider::acp::AcpHealth;
-use crate::provider::build_provider_for_backend;
+use crate::provider::{build_provider_for_backend, ErrorClass};
 use crate::ws::protocol::{
-    constant_time_eq, AuthErrorCode, ClientFrame, DaemonHealth, DaemonStatus, RequestLane,
-    ServerFrame,
+    constant_time_eq, AuthErrorCode, ClientFrame, CoachStatus, DaemonHealth, DaemonStatus,
+    RequestLane, ServerFrame,
 };
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
@@ -333,6 +336,9 @@ impl SharedHub {
     fn reload_from_disk(self: &Arc<Self>) {
         match load_coach_config_strict(&self.coach_home) {
             Ok(valid_cfg) => {
+                // Always clear in-memory LRU caches on config hot-reload, even when
+                // effective config values are unchanged (e.g. file touch / comment edit).
+                self.current_engine().clear_caches();
                 self.swap_to_validated_config(valid_cfg, false);
             }
             Err(err_msg) => {
@@ -348,6 +354,76 @@ impl SharedHub {
                     .send(ServerFrame::from_status(&updated_status));
             }
         }
+    }
+
+    /// Updates shared daemon health / cooldown status after a terminal `request.error`
+    /// according to the 4-class failure isolation matrix (never clobbering an active
+    /// Amber `config_warning`).
+    fn record_request_error(
+        &self,
+        error_class: ErrorClass,
+        message: &str,
+        hint: &str,
+        cooldown_ms: Option<u64>,
+    ) {
+        let circuit_open = self.current_engine().is_circuit_breaker_open();
+        let updated = {
+            let mut status = self.status.lock().expect("status lock poisoned");
+            if status.config_warning.is_some() {
+                return;
+            }
+            let prev = status.clone();
+            match error_class {
+                ErrorClass::SetupRequired | ErrorClass::AuthFailed => {
+                    status.health = DaemonHealth::Error;
+                    status.detail = Some(format_rail_fix_detail(message, hint));
+                }
+                ErrorClass::QuotaOrRateLimited => {
+                    let duration = cooldown_ms
+                        .filter(|&ms| ms > 0)
+                        .unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN_MS);
+                    status.health = DaemonHealth::Warning;
+                    status.detail = Some(format_rail_fix_detail(message, hint));
+                    status.lookup_suppressed_until_ms = Some(now_epoch_ms().saturating_add(duration));
+                }
+                ErrorClass::TransientOrProcessError => {
+                    if circuit_open {
+                        status.health = DaemonHealth::Error;
+                        status.detail = Some(format_rail_fix_detail(message, hint));
+                    } else {
+                        // Ordinary transient errors keep the rail dot Green.
+                        return;
+                    }
+                }
+            }
+            if *status == prev {
+                return;
+            }
+            status.clone()
+        };
+        let _ = self.broadcast_tx.send(ServerFrame::from_status(&updated));
+    }
+
+    /// Restores healthy status and clears any quota cooldown after a live (non-cached,
+    /// non-passthrough) backend turn succeeds.
+    fn record_request_success(&self) {
+        let updated = {
+            let mut status = self.status.lock().expect("status lock poisoned");
+            if status.config_warning.is_some() {
+                return;
+            }
+            if status.health == DaemonHealth::Ready
+                && status.lookup_suppressed_until_ms.is_none()
+                && status.detail.is_none()
+            {
+                return;
+            }
+            status.health = DaemonHealth::Ready;
+            status.detail = None;
+            status.lookup_suppressed_until_ms = None;
+            status.clone()
+        };
+        let _ = self.broadcast_tx.send(ServerFrame::from_status(&updated));
     }
 
     /// Handles `backend.switch`: validates target backend, updates `[coach].backend` via
@@ -812,6 +888,26 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
                     }
                     if send_frame(&mut sink, &frame).await.is_err() {
                         break;
+                    }
+                    match &frame {
+                        ServerFrame::RequestError {
+                            error_class,
+                            message,
+                            hint,
+                            cooldown_ms,
+                            ..
+                        } => {
+                            hub.record_request_error(*error_class, message, hint, *cooldown_ms);
+                        }
+                        ServerFrame::CoachDone {
+                            status, cached: false, ..
+                        } if *status != CoachStatus::Passthrough => {
+                            hub.record_request_success();
+                        }
+                        ServerFrame::LookupDone { cached: false, .. } => {
+                            hub.record_request_success();
+                        }
+                        _ => {}
                     }
                 }
             }

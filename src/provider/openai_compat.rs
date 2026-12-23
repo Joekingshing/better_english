@@ -1,19 +1,20 @@
 use crate::config::coach_config::{
-    is_loopback_base_url, OpenAiCompatConfig, StructuredOutputMode,
+    is_loopback_base_url, OpenAiCompatConfig, StructuredOutputMode, TimeoutConfig,
 };
 use crate::config::secrets::resolve_backend_secret;
+use crate::engine::resilience::DEFAULT_RATE_LIMIT_COOLDOWN_MS;
 use crate::provider::{CoachProvider, CompletionRequest, ProviderError};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Client, StatusCode};
 use serde_json::{Map, Value};
+use std::error::Error as StdError;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-
-const DEFAULT_RATE_LIMIT_COOLDOWN_MS: u64 = 5 * 60 * 1000;
 
 pub struct OpenAiCompatAdapter {
     config: OpenAiCompatConfig,
@@ -191,10 +192,9 @@ impl OpenAiCompatAdapter {
                 "Wait briefly, retry, or switch Coach Backend.",
                 Some(retry_after_ms.unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN_MS)),
             ),
-            500..=599 => ProviderError::transient(
+            500..=599 => ProviderError::transient_auto_retryable(
                 format!("Upstream server error from `{}` ({detail})", self.config.name),
                 "Retry or use Send Raw.",
-                true,
             ),
             _ => ProviderError::transient(
                 format!("Coach Backend request failed ({detail})"),
@@ -205,7 +205,9 @@ impl OpenAiCompatAdapter {
     }
 
     fn map_transport_error(&self, err: &reqwest::Error) -> ProviderError {
-        if err.is_connect() && is_loopback_base_url(&self.config.base_url) {
+        if (err.is_connect() || has_connection_refused(err))
+            && is_loopback_base_url(&self.config.base_url)
+        {
             return ProviderError::transient(
                 format!(
                     "Local server not running for `{}` ({})",
@@ -222,17 +224,32 @@ impl OpenAiCompatAdapter {
                 false,
             );
         }
-        ProviderError::transient(
+        ProviderError::transient_auto_retryable(
             format!("Network error talking to `{}`: {err}", self.config.name),
             "Check connectivity, retry, or use Send Raw.",
-            true,
         )
     }
 }
 
+fn has_connection_refused(err: &reqwest::Error) -> bool {
+    let mut source: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(cur) = source {
+        if let Some(io_err) = cur.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == ErrorKind::ConnectionRefused {
+                return true;
+            }
+        }
+        source = cur.source();
+    }
+    false
+}
+
 fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let val = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    val.parse::<u64>().ok().map(|secs| secs.saturating_mul(1000))
+    val.parse::<u64>()
+        .ok()
+        .filter(|&secs| secs > 0)
+        .map(|secs| secs.saturating_mul(1000))
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -269,6 +286,10 @@ impl CoachProvider for OpenAiCompatAdapter {
         &self.config.model
     }
 
+    fn timeouts(&self) -> TimeoutConfig {
+        self.config.timeouts.clone()
+    }
+
     fn supports_blank_json_retry(&self) -> bool {
         self.config.blank_whitespace_retry
     }
@@ -287,11 +308,12 @@ impl CoachProvider for OpenAiCompatAdapter {
         let body = self.build_request_body(&req);
         let url = self.completions_url();
 
-        let started = Instant::now();
+        let attempt_started = Instant::now();
         let total_budget = Duration::from_millis(self.config.timeouts.total_ms);
         let ttft_budget = Duration::from_millis(self.config.timeouts.ttft_ms);
         let chunk_idle_budget = Duration::from_millis(self.config.timeouts.chunk_idle_ms);
-        let total_deadline = started + total_budget;
+        let total_deadline = req.total_deadline.unwrap_or(attempt_started + total_budget);
+        let ttft_deadline = (attempt_started + ttft_budget).min(total_deadline);
 
         let mut request_builder = self
             .client
@@ -303,7 +325,14 @@ impl CoachProvider for OpenAiCompatAdapter {
             request_builder = request_builder.header(AUTHORIZATION, format!("Bearer {key}"));
         }
 
-        let send_wait = ttft_budget.min(total_deadline.saturating_duration_since(Instant::now()));
+        let send_wait = ttft_deadline.saturating_duration_since(Instant::now());
+        if send_wait.is_zero() {
+            return Err(ProviderError::transient(
+                format!("Coach Backend `{}` timed out before sending request", self.config.name),
+                "Retry or use Send Raw.",
+                false,
+            ));
+        }
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProviderError::cancelled()),
@@ -313,7 +342,7 @@ impl CoachProvider for OpenAiCompatAdapter {
                     Ok(Err(err)) => return Err(self.map_transport_error(&err)),
                     Err(_) => {
                         return Err(ProviderError::transient(
-                            format!("Timed out waiting for `{}` response headers", self.config.name),
+                            format!("Timed out waiting for `{}` first token", self.config.name),
                             "Retry or use Send Raw.",
                             false,
                         ));
@@ -340,7 +369,8 @@ impl CoachProvider for OpenAiCompatAdapter {
         let mut saw_first_content = false;
 
         loop {
-            let remaining_total = total_deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let remaining_total = total_deadline.saturating_duration_since(now);
             if remaining_total.is_zero() {
                 return Err(ProviderError::transient(
                     format!("Coach Backend `{}` exceeded total timeout", self.config.name),
@@ -351,7 +381,15 @@ impl CoachProvider for OpenAiCompatAdapter {
             let step_timeout = if saw_first_content {
                 chunk_idle_budget.min(remaining_total)
             } else {
-                ttft_budget.min(remaining_total)
+                let remaining_ttft = ttft_deadline.saturating_duration_since(now);
+                if remaining_ttft.is_zero() {
+                    return Err(ProviderError::transient(
+                        format!("Timed out waiting for `{}` first token", self.config.name),
+                        "Retry or use Send Raw.",
+                        false,
+                    ));
+                }
+                remaining_ttft.min(remaining_total)
             };
 
             let next_item = tokio::select! {
@@ -363,8 +401,13 @@ impl CoachProvider for OpenAiCompatAdapter {
                         Ok(Some(Err(err))) => return Err(self.map_transport_error(&err)),
                         Ok(None) => None,
                         Err(_) => {
+                            let msg = if saw_first_content {
+                                format!("Stream stalled from `{}` between chunks", self.config.name)
+                            } else {
+                                format!("Timed out waiting for `{}` first token", self.config.name)
+                            };
                             return Err(ProviderError::transient(
-                                format!("Stream stalled from `{}`", self.config.name),
+                                msg,
                                 "Retry or use Send Raw.",
                                 false,
                             ));

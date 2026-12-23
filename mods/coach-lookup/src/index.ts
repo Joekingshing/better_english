@@ -187,7 +187,11 @@ export default class CoachLookupView extends View {
                   div()
                     .text_size(12)
                     .text_color(t.dim)
-                    .child("Explaining…"),
+                    .child(
+                      state.warming
+                        ? "Warming up Coach Backend…"
+                        : "Explaining…",
+                    ),
                 ),
             ),
           )
