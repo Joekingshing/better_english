@@ -1,0 +1,25 @@
+{
+  "place": "none",
+  "title": "Prompt Coach (Proto)",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Proto: Toggle Prompt Coach",
+      "command": "coach-composer-proto.toggle",
+      "group": "Coach Proto",
+      "words": "english coach composer prompt toggle"
+    },
+    {
+      "title": "Proto: Pause / Resume Selection Lookup",
+      "command": "coach-composer-proto.toggle-lookup",
+      "group": "Coach Proto",
+      "words": "english lookup pause resume"
+    },
+    {
+      "title": "Proto: Toggle Diagnostics Panel",
+      "command": "coach-composer-proto.toggle-diag",
+      "group": "Coach Proto",
+      "words": "diagnostics telemetry timing debug"
+    }
+  ]
+}
