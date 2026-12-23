@@ -10,17 +10,41 @@ export const FOCUS_HANDOFF_MS = 35;
 export const PASTE_GAP_MS = 200;
 export const CLIPBOARD_RESTORE_MS = 120;
 
+export const LOOKUP_DEFAULT_SETTLE_MS = 250;
+export const LOOKUP_DEFAULT_MAX_CHARS = 500;
+export const LOOKUP_DEFAULT_MAX_LINES = 4;
+export const LOOKUP_POLL_MS = 100;
+export const LOOKUP_MAX_W = 360;
+export const LOOKUP_MAX_H = 240;
+export const LOOKUP_BODY_MAX_H = 192;
+export const LOOKUP_TRANSIENT_DISMISS_MS = 3000;
+export const LOOKUP_QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
+
 export const SHARED_LOOKUP_STATE = "herdr_coach.lookup.state";
 export const SHARED_LOOKUP_DISMISS = "herdr_coach.lookup.dismiss";
 
 export type DaemonHealth = "ready" | "warming" | "warning" | "error";
 export type RequestLane = "coach" | "lookup";
 export type CoachStatus = "natural" | "rewrite" | "passthrough";
+export type LookupKind = "word" | "phrase" | "sentence";
+export type LookupTextField = "meaning" | "note";
 export type ErrorClass =
   | "setup_required"
   | "auth_failed"
   | "quota_or_rate_limited"
   | "transient_or_process_error";
+
+export interface LookupConfig {
+  settle_ms: number;
+  max_chars: number;
+  max_lines: number;
+  enable_non_agent_panes: boolean;
+}
+
+export interface LookupGloss {
+  en: string;
+  zh: string;
+}
 
 export interface UiState {
   lookup_paused: boolean;
@@ -36,6 +60,7 @@ export interface DaemonStatus {
   config_warning?: string | null;
   badges: string[];
   detail?: string | null;
+  lookup_config?: LookupConfig | null;
 }
 
 export interface EnsureOutput {
@@ -78,6 +103,14 @@ export type ClientFrame =
       bypass_cache?: boolean;
     }
   | {
+      type: "lookup.request";
+      request_id: number;
+      selection: string;
+      context_before: string;
+      context_after: string;
+      bypass_cache?: boolean;
+    }
+  | {
       type: "request.cancel";
       lane: RequestLane;
       request_id: number;
@@ -107,6 +140,7 @@ export type ServerFrame =
       config_warning?: string | null;
       badges: string[];
       detail?: string | null;
+      lookup_config?: LookupConfig | null;
     }
   | {
       type: "coach.status";
@@ -143,6 +177,39 @@ export type ServerFrame =
       timing_ms: TimingMs;
     }
   | {
+      type: "lookup.meta";
+      request_id: number;
+      kind: LookupKind;
+      headword: string;
+      ipa: string;
+      pos: string;
+    }
+  | {
+      type: "lookup.text_delta";
+      request_id: number;
+      field: LookupTextField;
+      delta: string;
+    }
+  | {
+      type: "lookup.gloss";
+      request_id: number;
+      en: string;
+      zh: string;
+    }
+  | {
+      type: "lookup.done";
+      request_id: number;
+      kind: LookupKind;
+      headword: string;
+      ipa: string;
+      pos: string;
+      meaning: string;
+      note: string;
+      glosses: LookupGloss[];
+      cached: boolean;
+      timing_ms: TimingMs;
+    }
+  | {
       type: "request.cancelled";
       lane: RequestLane;
       request_id: number;
@@ -162,13 +229,13 @@ export interface LookupSharedState {
   requestId: number;
   selection: string;
   phase: "idle" | "loading" | "streaming" | "done" | "error";
-  kind: "word" | "phrase" | "sentence" | null;
+  kind: LookupKind | null;
   headword: string;
   ipa: string;
   pos: string;
   meaning: string;
   note: string;
-  glosses: { en: string; zh: string }[];
+  glosses: LookupGloss[];
   error: string | null;
   flipped: boolean;
   boxHeight: number;

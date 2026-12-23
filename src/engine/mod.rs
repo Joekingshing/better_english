@@ -1,4 +1,5 @@
 pub mod diff;
+pub mod lookup;
 pub mod parser;
 pub mod prompt;
 

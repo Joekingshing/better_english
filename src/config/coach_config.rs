@@ -9,6 +9,30 @@ pub const DEFAULT_LOCAL_TTFT_MS: u64 = 15_000;
 pub const DEFAULT_CHUNK_IDLE_MS: u64 = 8_000;
 pub const DEFAULT_TOTAL_MS: u64 = 25_000;
 
+pub const DEFAULT_LOOKUP_SETTLE_MS: u64 = 250;
+pub const DEFAULT_LOOKUP_MAX_CHARS: usize = 500;
+pub const DEFAULT_LOOKUP_MAX_LINES: usize = 4;
+pub const DEFAULT_LOOKUP_ENABLE_NON_AGENT_PANES: bool = true;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupConfig {
+    pub settle_ms: u64,
+    pub max_chars: usize,
+    pub max_lines: usize,
+    pub enable_non_agent_panes: bool,
+}
+
+impl Default for LookupConfig {
+    fn default() -> Self {
+        Self {
+            settle_ms: DEFAULT_LOOKUP_SETTLE_MS,
+            max_chars: DEFAULT_LOOKUP_MAX_CHARS,
+            max_lines: DEFAULT_LOOKUP_MAX_LINES,
+            enable_non_agent_panes: DEFAULT_LOOKUP_ENABLE_NON_AGENT_PANES,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StructuredOutputMode {
@@ -58,7 +82,30 @@ pub enum ResolvedBackend {
 struct RawConfigFile {
     coach: RawCoachSection,
     timeouts: RawTimeoutsSection,
+    lookup: RawLookupSection,
     backends: BTreeMap<String, RawBackendOverride>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RawLookupSection {
+    settle_ms: Option<u64>,
+    max_chars: Option<usize>,
+    max_lines: Option<usize>,
+    enable_non_agent_panes: Option<bool>,
+}
+
+impl RawLookupSection {
+    fn resolve(&self) -> LookupConfig {
+        LookupConfig {
+            settle_ms: self.settle_ms.unwrap_or(DEFAULT_LOOKUP_SETTLE_MS),
+            max_chars: self.max_chars.unwrap_or(DEFAULT_LOOKUP_MAX_CHARS),
+            max_lines: self.max_lines.unwrap_or(DEFAULT_LOOKUP_MAX_LINES),
+            enable_non_agent_panes: self
+                .enable_non_agent_panes
+                .unwrap_or(DEFAULT_LOOKUP_ENABLE_NON_AGENT_PANES),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -98,6 +145,7 @@ struct RawBackendOverride {
 #[derive(Debug, Clone)]
 pub struct LoadedCoachConfig {
     pub backend: ResolvedBackend,
+    pub lookup: LookupConfig,
     pub config_warning: Option<String>,
 }
 
@@ -220,6 +268,7 @@ pub fn load_coach_config(coach_home: &Path) -> LoadedCoachConfig {
                     hint: "Configure an OpenAI-compatible backend in config.toml (e.g. deepseek, openai, gemini, ollama, or llama-server).".to_string(),
                     is_default_auto: true,
                 },
+                lookup: LookupConfig::default(),
                 config_warning: None,
             };
         }
@@ -232,6 +281,7 @@ pub fn load_coach_config(coach_home: &Path) -> LoadedCoachConfig {
                     hint: "Check permissions on config.toml.".to_string(),
                     is_default_auto: false,
                 },
+                lookup: LookupConfig::default(),
                 config_warning: Some(format!("Failed to read config.toml: {err}")),
             };
         }
@@ -252,11 +302,13 @@ pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
                     hint: "Fix syntax errors in config.toml.".to_string(),
                     is_default_auto: false,
                 },
+                lookup: LookupConfig::default(),
                 config_warning: Some(format!("config.toml parse error: {err}")),
             };
         }
     };
 
+    let lookup = parsed.lookup.resolve();
     let backend_name = parsed.coach.backend.trim();
     if backend_name.is_empty() || backend_name == "auto" {
         return LoadedCoachConfig {
@@ -267,6 +319,7 @@ pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
                 hint: "Set [coach] backend = \"deepseek\" | \"openai\" | \"gemini\" | \"ollama\" | \"llama-server\" in config.toml.".to_string(),
                 is_default_auto: true,
             },
+            lookup,
             config_warning: None,
         };
     }
@@ -285,6 +338,7 @@ pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
                 hint: "Select an OpenAI-compatible preset in config.toml or upgrade once Antigravity ACP is enabled.".to_string(),
                 is_default_auto: false,
             },
+            lookup,
             config_warning: None,
         };
     }
@@ -339,6 +393,7 @@ pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
                     || structured_output_mode == StructuredOutputMode::JsonObject,
                 timeouts,
             }),
+            lookup,
             config_warning: None,
         };
     }
@@ -355,6 +410,7 @@ pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
                     hint: "Set adapter = \"openai-compat\" in config.toml.".to_string(),
                     is_default_auto: false,
                 },
+                lookup,
                 config_warning: None,
             };
         }
@@ -368,6 +424,7 @@ pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
                     hint: format!("Add base_url under [backends.{backend_name}] in config.toml."),
                     is_default_auto: false,
                 },
+                lookup,
                 config_warning: None,
             };
         };
@@ -381,6 +438,7 @@ pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
                     hint: format!("Add model under [backends.{backend_name}] in config.toml."),
                     is_default_auto: false,
                 },
+                lookup,
                 config_warning: None,
             };
         };
@@ -423,6 +481,7 @@ pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
                 blank_whitespace_retry: structured_output_mode == StructuredOutputMode::JsonObject,
                 timeouts,
             }),
+            lookup,
             config_warning: None,
         };
     }
@@ -435,6 +494,7 @@ pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
             hint: "Use a built-in preset (deepseek, openai, gemini, ollama, llama-server) or define [backends.<name>] in config.toml.".to_string(),
             is_default_auto: false,
         },
+        lookup,
         config_warning: None,
     }
 }
