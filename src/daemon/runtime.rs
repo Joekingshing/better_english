@@ -55,21 +55,19 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     }
 }
 
-pub fn write_runtime_private(coach_home: &Path, info: &RuntimeInfo) -> Result<()> {
-    ensure_private_dir(coach_home)?;
-    let final_path = runtime_path(coach_home);
+pub fn write_private_file(dir: &Path, filename: &str, payload: &[u8]) -> Result<()> {
+    ensure_private_dir(dir)?;
+    let final_path = dir.join(filename);
     let mut nonce = [0u8; 4];
     let _ = getrandom::getrandom(&mut nonce);
-    let tmp_path = coach_home.join(format!(
-        "runtime.json.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
+    let tmp_path = dir.join(format!(
+        "{filename}.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
         std::process::id(),
         nonce[0],
         nonce[1],
         nonce[2],
         nonce[3]
     ));
-
-    let payload = serde_json::to_vec_pretty(info)?;
 
     #[cfg(unix)]
     {
@@ -79,8 +77,8 @@ pub fn write_runtime_private(coach_home: &Path, info: &RuntimeInfo) -> Result<()
             .create_new(true)
             .mode(0o600)
             .open(&tmp_path)
-            .with_context(|| format!("create temp runtime file {}", tmp_path.display()))?;
-        file.write_all(&payload)?;
+            .with_context(|| format!("create temp private file {}", tmp_path.display()))?;
+        file.write_all(payload)?;
         file.sync_all()?;
         // Enforce 0600 explicitly regardless of process umask.
         std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
@@ -92,8 +90,8 @@ pub fn write_runtime_private(coach_home: &Path, info: &RuntimeInfo) -> Result<()
             .write(true)
             .create_new(true)
             .open(&tmp_path)
-            .with_context(|| format!("create temp runtime file {}", tmp_path.display()))?;
-        file.write_all(&payload)?;
+            .with_context(|| format!("create temp private file {}", tmp_path.display()))?;
+        file.write_all(payload)?;
         file.sync_all()?;
         drop(file);
         apply_windows_user_only_acl(&tmp_path)?;
@@ -105,7 +103,7 @@ pub fn write_runtime_private(coach_home: &Path, info: &RuntimeInfo) -> Result<()
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        file.write_all(&payload)?;
+        file.write_all(payload)?;
         file.sync_all()?;
     }
 
@@ -113,13 +111,18 @@ pub fn write_runtime_private(coach_home: &Path, info: &RuntimeInfo) -> Result<()
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
             format!(
-                "atomically install runtime.json at {}",
+                "atomically install private file at {}",
                 final_path.display()
             )
         });
     }
 
     Ok(())
+}
+
+pub fn write_runtime_private(coach_home: &Path, info: &RuntimeInfo) -> Result<()> {
+    let payload = serde_json::to_vec_pretty(info)?;
+    write_private_file(coach_home, "runtime.json", &payload)
 }
 
 pub fn read_runtime(coach_home: &Path) -> Option<RuntimeInfo> {

@@ -13,6 +13,30 @@ export const CLIPBOARD_RESTORE_MS = 120;
 export const SHARED_LOOKUP_STATE = "herdr_coach.lookup.state";
 export const SHARED_LOOKUP_DISMISS = "herdr_coach.lookup.dismiss";
 
+export const DEFAULT_AVAILABLE_BACKENDS: readonly string[] = [
+  "auto",
+  "antigravity",
+  "deepseek",
+  "openai",
+  "gemini",
+  "ollama",
+  "llama-server",
+];
+
+export interface LookupConfig {
+  settle_ms: number;
+  max_chars: number;
+  max_lines: number;
+  enable_non_agent_panes: boolean;
+}
+
+export const DEFAULT_LOOKUP_CONFIG: LookupConfig = {
+  settle_ms: 250,
+  max_chars: 500,
+  max_lines: 4,
+  enable_non_agent_panes: true,
+};
+
 export type DaemonHealth = "ready" | "warming" | "warning" | "error";
 export type RequestLane = "coach" | "lookup";
 export type CoachStatus = "natural" | "rewrite" | "passthrough";
@@ -36,6 +60,8 @@ export interface DaemonStatus {
   config_warning?: string | null;
   badges: string[];
   detail?: string | null;
+  available_backends?: string[];
+  lookup_config?: LookupConfig | null;
 }
 
 export interface EnsureOutput {
@@ -70,6 +96,10 @@ export type ClientFrame =
       type: "state.update";
       lookup_paused?: boolean;
       expanded_height_px?: number;
+    }
+  | {
+      type: "backend.switch";
+      backend: string;
     }
   | {
       type: "coach.request";
@@ -107,6 +137,8 @@ export type ServerFrame =
       config_warning?: string | null;
       badges: string[];
       detail?: string | null;
+      available_backends?: string[];
+      lookup_config?: LookupConfig | null;
     }
   | {
       type: "coach.status";

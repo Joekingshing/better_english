@@ -1,11 +1,14 @@
 pub mod protocol;
 
 use crate::assets::{DAEMON_VERSION, MIN_HERDR_VERSION, PROTOCOL_VERSION};
-use crate::config::coach_config::{load_coach_config, ResolvedBackend};
+use crate::config::coach_config::{
+    load_coach_config, load_coach_config_strict, update_backend_in_config_toml, LoadedCoachConfig,
+};
+use crate::config::secrets::secrets_path;
 use crate::config::state::{PersistedState, UiState};
+use crate::config::watcher::{spawn_config_watcher, DEFAULT_RELOAD_DEBOUNCE};
 use crate::engine::CoachEngine;
-use crate::provider::openai_compat::OpenAiCompatAdapter;
-use crate::provider::CoachProvider;
+use crate::provider::build_provider_for_backend;
 use crate::ws::protocol::{
     constant_time_eq, AuthErrorCode, ClientFrame, DaemonHealth, DaemonStatus, RequestLane,
     ServerFrame,
@@ -15,7 +18,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -49,102 +52,56 @@ struct SharedHub {
     auth_timeout: Duration,
     state: Mutex<PersistedState>,
     status: Mutex<DaemonStatus>,
-    engine: Arc<CoachEngine>,
+    active_config: Mutex<LoadedCoachConfig>,
+    last_secrets_bytes: Mutex<Option<Vec<u8>>>,
+    engine: RwLock<Arc<CoachEngine>>,
     broadcast_tx: broadcast::Sender<ServerFrame>,
     active_clients: AtomicUsize,
     activity_gen: AtomicU64,
     idle_notify: Notify,
 }
 
+fn read_secrets_bytes(coach_home: &std::path::Path) -> Option<Vec<u8>> {
+    std::fs::read(secrets_path(coach_home)).ok()
+}
+
+fn build_status_from_loaded(
+    loaded: &LoadedCoachConfig,
+    built_health: DaemonHealth,
+    built_detail: Option<String>,
+    lookup_paused: bool,
+) -> DaemonStatus {
+    let (health, detail) = if let Some(warn) = loaded.config_warning.as_ref() {
+        (DaemonHealth::Warning, Some(warn.clone()))
+    } else {
+        (built_health, built_detail)
+    };
+    DaemonStatus {
+        health,
+        backend: loaded.backend.backend_name().to_string(),
+        model: loaded.backend.model_name().to_string(),
+        lookup_paused,
+        lookup_suppressed_until_ms: None,
+        config_warning: loaded.config_warning.clone(),
+        badges: Vec::new(),
+        detail,
+        available_backends: loaded.available_backends.clone(),
+        lookup_config: Some(loaded.lookup.clone()),
+    }
+}
+
 impl SharedHub {
     fn new(config: &WsServerConfig) -> Self {
         let persisted = PersistedState::load(&config.coach_home);
         let loaded = load_coach_config(&config.coach_home);
-
-        let (engine, status) = match loaded.backend {
-            ResolvedBackend::OpenAiCompat(oai_cfg) => {
-                let backend = oai_cfg.name.clone();
-                let model = oai_cfg.model.clone();
-                let missing_env = oai_cfg.api_key_env.as_deref().and_then(|env_name| {
-                    match std::env::var(env_name) {
-                        Ok(val) if !val.trim().is_empty() => None,
-                        _ => Some(env_name.to_string()),
-                    }
-                });
-
-                match OpenAiCompatAdapter::new(oai_cfg) {
-                    Ok(adapter) => {
-                        let provider: Arc<dyn CoachProvider> = Arc::new(adapter);
-                        let (health, detail) = match missing_env {
-                            Some(env_name) => (
-                                DaemonHealth::Error,
-                                Some(format!("Missing {env_name}")),
-                            ),
-                            None => (DaemonHealth::Ready, None),
-                        };
-                        (
-                            Arc::new(CoachEngine::with_provider(provider)),
-                            DaemonStatus {
-                                health,
-                                backend,
-                                model,
-                                lookup_paused: persisted.lookup_paused,
-                                lookup_suppressed_until_ms: None,
-                                config_warning: loaded.config_warning,
-                                badges: Vec::new(),
-                                detail,
-                            },
-                        )
-                    }
-                    Err(err) => (
-                        Arc::new(CoachEngine::unconfigured(err.message.clone(), err.hint)),
-                        DaemonStatus {
-                            health: DaemonHealth::Error,
-                            backend,
-                            model,
-                            lookup_paused: persisted.lookup_paused,
-                            lookup_suppressed_until_ms: None,
-                            config_warning: loaded.config_warning,
-                            badges: Vec::new(),
-                            detail: Some(err.message),
-                        },
-                    ),
-                }
-            }
-            ResolvedBackend::Unconfigured {
-                backend,
-                model,
-                reason,
-                hint,
-                is_default_auto,
-            } => {
-                let health = if loaded.config_warning.is_some() {
-                    DaemonHealth::Warning
-                } else if is_default_auto {
-                    DaemonHealth::Ready
-                } else {
-                    DaemonHealth::Error
-                };
-                let detail = if is_default_auto {
-                    Some("Companion Daemon connected".to_string())
-                } else {
-                    Some(reason.clone())
-                };
-                (
-                    Arc::new(CoachEngine::unconfigured(reason, hint)),
-                    DaemonStatus {
-                        health,
-                        backend,
-                        model,
-                        lookup_paused: persisted.lookup_paused,
-                        lookup_suppressed_until_ms: None,
-                        config_warning: loaded.config_warning,
-                        badges: Vec::new(),
-                        detail,
-                    },
-                )
-            }
-        };
+        let built = build_provider_for_backend(&config.coach_home, &loaded.backend);
+        let status = build_status_from_loaded(
+            &loaded,
+            built.health,
+            built.detail,
+            persisted.lookup_paused,
+        );
+        let secrets_bytes = read_secrets_bytes(&config.coach_home);
 
         let (broadcast_tx, _) = broadcast::channel(64);
         Self {
@@ -153,12 +110,18 @@ impl SharedHub {
             auth_timeout: config.auth_timeout,
             state: Mutex::new(persisted),
             status: Mutex::new(status),
-            engine,
+            active_config: Mutex::new(loaded),
+            last_secrets_bytes: Mutex::new(secrets_bytes),
+            engine: RwLock::new(built.engine),
             broadcast_tx,
             active_clients: AtomicUsize::new(0),
             activity_gen: AtomicU64::new(0),
             idle_notify: Notify::new(),
         }
+    }
+
+    fn current_engine(&self) -> Arc<CoachEngine> {
+        Arc::clone(&self.engine.read().expect("engine lock poisoned"))
     }
 
     fn snapshot(&self) -> (UiState, DaemonStatus) {
@@ -174,6 +137,17 @@ impl SharedHub {
     ) -> ServerFrame {
         let updated_status = {
             let mut state = self.state.lock().expect("state lock poisoned");
+            // Preserve externally-written metadata fields (e.g. from `sync`/`ensure`) on disk.
+            let disk = PersistedState::load(&self.coach_home);
+            if disk.synced_herdr_version.is_some() {
+                state.synced_herdr_version = disk.synced_herdr_version;
+            }
+            if disk.main_coach_hash.is_some() {
+                state.main_coach_hash = disk.main_coach_hash;
+            }
+            if disk.last_update_check_at.is_some() {
+                state.last_update_check_at = disk.last_update_check_at;
+            }
             if let Some(paused) = lookup_paused {
                 state.lookup_paused = paused;
             }
@@ -189,6 +163,101 @@ impl SharedHub {
         let frame = ServerFrame::from_status(&updated_status);
         let _ = self.broadcast_tx.send(frame.clone());
         frame
+    }
+
+    /// Atomically applies a validated `LoadedCoachConfig`, swapping the live provider
+    /// (gracefully shutting down the previous provider and warming the new one) and
+    /// broadcasting `status.update`.
+    fn swap_to_validated_config(&self, new_cfg: LoadedCoachConfig, force_broadcast: bool) {
+        let new_secrets_bytes = read_secrets_bytes(&self.coach_home);
+
+        let unchanged = {
+            let cur_cfg = self.active_config.lock().expect("active_config poisoned");
+            let cur_secrets = self
+                .last_secrets_bytes
+                .lock()
+                .expect("last_secrets_bytes poisoned");
+            let cur_status = self.status.lock().expect("status lock poisoned");
+            *cur_cfg == new_cfg
+                && *cur_secrets == new_secrets_bytes
+                && cur_status.config_warning.is_none()
+        };
+        if unchanged && !force_broadcast {
+            return;
+        }
+
+        let built = build_provider_for_backend(&self.coach_home, &new_cfg.backend);
+        let lookup_paused = self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .lookup_paused;
+        let new_status =
+            build_status_from_loaded(&new_cfg, built.health, built.detail, lookup_paused);
+
+        let old_engine = {
+            let mut eng_guard = self.engine.write().expect("engine lock poisoned");
+            std::mem::replace(&mut *eng_guard, Arc::clone(&built.engine))
+        };
+        *self.active_config.lock().expect("active_config poisoned") = new_cfg;
+        *self
+            .last_secrets_bytes
+            .lock()
+            .expect("last_secrets_bytes poisoned") = new_secrets_bytes;
+        *self.status.lock().expect("status lock poisoned") = new_status.clone();
+
+        let new_engine = built.engine;
+        tokio::spawn(async move {
+            old_engine.shutdown().await;
+            new_engine.warm_up().await;
+        });
+
+        let _ = self.broadcast_tx.send(ServerFrame::from_status(&new_status));
+    }
+
+    /// Hot-reloads `config.toml` / `secrets.toml` from disk.
+    /// On invalid TOML, schema error, or disallowed plaintext `api_key`, preserves the
+    /// last known-good active `CoachEngine`, sets the rail dot to Amber warning, and
+    /// broadcasts `status.update` with `config_warning`.
+    fn reload_from_disk(&self) {
+        match load_coach_config_strict(&self.coach_home) {
+            Ok(valid_cfg) => {
+                self.swap_to_validated_config(valid_cfg, false);
+            }
+            Err(err_msg) => {
+                let updated_status = {
+                    let mut status = self.status.lock().expect("status lock poisoned");
+                    status.health = DaemonHealth::Warning;
+                    status.config_warning = Some(err_msg.clone());
+                    status.detail = Some(err_msg);
+                    status.clone()
+                };
+                let _ = self
+                    .broadcast_tx
+                    .send(ServerFrame::from_status(&updated_status));
+            }
+        }
+    }
+
+    /// Handles `backend.switch`: validates target backend, updates `[coach].backend` via
+    /// comment-preserving `toml_edit`, swaps the live provider, and broadcasts `status.update`.
+    /// On validation error, leaves `config.toml` and active provider untouched and returns
+    /// a targeted warning `ServerFrame` for the requesting client.
+    fn apply_backend_switch(&self, backend: &str) -> Option<ServerFrame> {
+        match update_backend_in_config_toml(&self.coach_home, backend) {
+            Ok(new_cfg) => {
+                self.swap_to_validated_config(new_cfg, true);
+                None
+            }
+            Err(err) => {
+                let mut warn_status = self.status.lock().expect("status lock poisoned").clone();
+                let msg = format!("{err:#}");
+                warn_status.health = DaemonHealth::Warning;
+                warn_status.config_warning = Some(msg.clone());
+                warn_status.detail = Some(msg);
+                Some(ServerFrame::from_status(&warn_status))
+            }
+        }
     }
 }
 
@@ -213,6 +282,14 @@ impl Drop for ActiveClientGuard {
     }
 }
 
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl RunningWsServer {
     pub async fn start(config: WsServerConfig) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -221,7 +298,27 @@ impl RunningWsServer {
         let idle_grace = config.idle_grace;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+        // Non-blocking warm-up of the initial active provider.
+        let initial_engine = hub.current_engine();
+        tokio::spawn(async move {
+            initial_engine.warm_up().await;
+        });
+
+        // Start ~300 ms debounced config.toml / secrets.toml hot-reload watcher.
+        let watcher_hub = Arc::clone(&hub);
+        let watcher_guard = spawn_config_watcher(
+            config.coach_home.clone(),
+            DEFAULT_RELOAD_DEBOUNCE,
+            shutdown_rx.clone(),
+            move || {
+                watcher_hub.reload_from_disk();
+            },
+        )
+        .ok()
+        .map(AbortOnDrop);
+
         let handle = tokio::spawn(async move {
+            let _watcher_guard = watcher_guard;
             let mut armed_gen = hub.activity_gen.load(Ordering::SeqCst);
             let mut idle_deadline: Option<Instant> = Some(Instant::now() + idle_grace);
 
@@ -276,6 +373,7 @@ impl RunningWsServer {
                 }
             }
 
+            hub.current_engine().shutdown().await;
             Ok(())
         });
 
@@ -433,6 +531,13 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
                                 ClientFrame::StateUpdate { lookup_paused, expanded_height_px } => {
                                     let _ = hub.apply_state_update(lookup_paused, expanded_height_px);
                                 }
+                                ClientFrame::BackendSwitch { backend } => {
+                                    if let Some(err_frame) = hub.apply_backend_switch(&backend) {
+                                        if send_frame(&mut sink, &err_frame).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
                                 ClientFrame::CoachRequest { request_id, draft, bypass_cache } => {
                                     // Latest-wins implicit cancellation on the coach lane.
                                     if let Some(prev) = active_coach.take() {
@@ -443,7 +548,7 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
                                         request_id,
                                         cancel: cancel.clone(),
                                     });
-                                    let engine = Arc::clone(&hub.engine);
+                                    let engine = hub.current_engine();
                                     let tx = outbound_tx.clone();
                                     tokio::spawn(async move {
                                         engine

@@ -1,8 +1,14 @@
 pub mod openai_compat;
 
+use crate::config::coach_config::{check_backend_readiness, BackendReadiness, ResolvedBackend};
+use crate::engine::CoachEngine;
+use crate::provider::openai_compat::OpenAiCompatAdapter;
+use crate::ws::protocol::DaemonHealth;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Path;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -119,6 +125,14 @@ pub trait CoachProvider: Send + Sync {
         false
     }
 
+    /// Optional non-blocking startup warm-up hook (e.g. spawning persistent `agy acp`
+    /// and pre-initializing 1 standby session).
+    async fn warm_up(&self) {}
+
+    /// Optional graceful shutdown hook invoked when swapping or reloading providers
+    /// (e.g. terminating a persistent `agy acp` subprocess).
+    async fn shutdown(&self) {}
+
     /// Streams raw assistant text chunks to `chunk_tx` until completion, cancellation,
     /// or transport error.
     async fn stream_completion(
@@ -127,4 +141,84 @@ pub trait CoachProvider: Send + Sync {
         chunk_tx: mpsc::Sender<String>,
         cancel: CancellationToken,
     ) -> Result<(), ProviderError>;
+}
+
+pub struct BuiltProvider {
+    pub engine: Arc<CoachEngine>,
+    pub health: DaemonHealth,
+    pub detail: Option<String>,
+}
+
+/// Clean provider-factory seam used on daemon startup, `config.toml` hot-reload, and
+/// explicit `backend.switch` swaps. Ticket #20 (`AntigravityAcpAdapter`) plugs directly
+/// into the `ResolvedBackend::Antigravity` match arm.
+pub fn build_provider_for_backend(coach_home: &Path, backend: &ResolvedBackend) -> BuiltProvider {
+    match backend {
+        ResolvedBackend::OpenAiCompat(oai_cfg) => {
+            let readiness = check_backend_readiness(coach_home, backend);
+            match OpenAiCompatAdapter::new_with_coach_home(
+                oai_cfg.clone(),
+                coach_home.to_path_buf(),
+            ) {
+                Ok(adapter) => {
+                    let provider: Arc<dyn CoachProvider> = Arc::new(adapter);
+                    let (health, detail) = match readiness {
+                        BackendReadiness::Ready => (DaemonHealth::Ready, None),
+                        BackendReadiness::MissingPrereq { message, hint } => {
+                            (DaemonHealth::Error, Some(format!("{message} — {hint}")))
+                        }
+                    };
+                    BuiltProvider {
+                        engine: Arc::new(CoachEngine::with_provider(provider)),
+                        health,
+                        detail,
+                    }
+                }
+                Err(err) => BuiltProvider {
+                    engine: Arc::new(CoachEngine::unconfigured(err.message.clone(), err.hint)),
+                    health: DaemonHealth::Error,
+                    detail: Some(err.message),
+                },
+            }
+        }
+        ResolvedBackend::Antigravity(_agy_cfg) => {
+            match check_backend_readiness(coach_home, backend) {
+                BackendReadiness::MissingPrereq { message, hint } => BuiltProvider {
+                    engine: Arc::new(CoachEngine::unconfigured(message.clone(), hint.clone())),
+                    health: DaemonHealth::Error,
+                    detail: Some(format!("{message} — {hint}")),
+                },
+                BackendReadiness::Ready => {
+                    // Seam for Ticket #20: instantiate `AntigravityAcpAdapter` here once merged.
+                    let reason = "AntigravityAcpAdapter is not wired in this build".to_string();
+                    let hint = "Switch Coach Backend with `herdr-coach use <name>` or upgrade once Antigravity ACP is merged.".to_string();
+                    BuiltProvider {
+                        engine: Arc::new(CoachEngine::unconfigured(reason.clone(), hint)),
+                        health: DaemonHealth::Error,
+                        detail: Some(reason),
+                    }
+                }
+            }
+        }
+        ResolvedBackend::Unconfigured {
+            reason,
+            hint,
+            is_default_auto,
+            ..
+        } => {
+            let (health, detail) = if *is_default_auto {
+                (
+                    DaemonHealth::Ready,
+                    Some("Companion Daemon connected".to_string()),
+                )
+            } else {
+                (DaemonHealth::Error, Some(reason.clone()))
+            };
+            BuiltProvider {
+                engine: Arc::new(CoachEngine::unconfigured(reason.clone(), hint.clone())),
+                health,
+                detail,
+            }
+        }
+    }
 }

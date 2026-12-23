@@ -9,7 +9,9 @@ import {
 import {
   BLOCK_ID,
   CLIPBOARD_RESTORE_MS,
+  DEFAULT_AVAILABLE_BACKENDS,
   DEFAULT_EXPANDED_PX,
+  DEFAULT_LOOKUP_CONFIG,
   DOUBLE_ENTER_MS,
   FOCUS_HANDOFF_MS,
   MIN_EXPANDED_PX,
@@ -24,6 +26,7 @@ import {
   type DaemonHealth,
   type EnsureOutput,
   type ErrorClass,
+  type LookupConfig,
   type RewriteSegment,
   type ServerFrame,
   type TimingMs,
@@ -53,6 +56,10 @@ export interface ComposerSnapshot {
   backend: string;
   model: string;
   detail: string | null;
+  configWarning: string | null;
+  availableBackends: string[];
+  backendPickerOpen: boolean;
+  lookupConfig: LookupConfig;
   badges: string[];
   lookupPaused: boolean;
   blockWidth: number;
@@ -162,6 +169,11 @@ export class CoachComposerController {
   private backend = "auto";
   private model = "";
   private detail: string | null = "Starting Companion Daemon…";
+  private configWarning: string | null = null;
+  private lastToastedConfigWarning: string | null = null;
+  private availableBackends: string[] = [...DEFAULT_AVAILABLE_BACKENDS];
+  private backendPickerOpen = false;
+  private lookupConfig: LookupConfig = { ...DEFAULT_LOOKUP_CONFIG };
   private daemonBadges: string[] = [];
   private herdrVersionBadge: string | null = null;
   private lookupPaused = false;
@@ -311,12 +323,55 @@ export class CoachComposerController {
         this.toggleLookupPaused();
         break;
       case "switch-backend":
-        this.detail = "Switch Coach Backend via `herdr-coach use <name>`";
-        this.host.notifyRender();
+        this.openBackendPicker();
         break;
       default:
         break;
     }
+  }
+
+  openBackendPicker(): void {
+    this.backendPickerOpen = true;
+    if (this.currentBlockPx() <= RAIL_PX + 10) {
+      this.expand();
+    } else {
+      this.host.notifyRender();
+    }
+  }
+
+  toggleBackendPicker(): void {
+    if (this.backendPickerOpen) {
+      this.closeBackendPicker();
+    } else {
+      this.openBackendPicker();
+    }
+  }
+
+  closeBackendPicker(): void {
+    if (!this.backendPickerOpen) return;
+    this.backendPickerOpen = false;
+    this.host.notifyRender();
+  }
+
+  selectBackend(backend: string): void {
+    const target = backend.trim();
+    if (!target) return;
+    this.backendPickerOpen = false;
+    if (!this.wsAuthed) {
+      this.host.notifyToast({
+        title: "Prompt Coach",
+        body: "Companion Daemon not connected. Reconnect or run `herdr-coach use " + target + "`.",
+        level: "warning",
+        timeout: 4000,
+      });
+      this.host.notifyRender();
+      return;
+    }
+    this.sendFrame({
+      type: "backend.switch",
+      backend: target,
+    });
+    this.host.notifyRender();
   }
 
   toggleCollapse(): void {
@@ -467,6 +522,11 @@ export class CoachComposerController {
    */
   handleEscape(): void {
     this.disarmDoubleEnter();
+    if (this.backendPickerOpen) {
+      this.backendPickerOpen = false;
+      this.host.notifyRender();
+      return;
+    }
     if (this.cancelCoaching()) {
       return;
     }
@@ -626,6 +686,10 @@ export class CoachComposerController {
       backend: this.backend,
       model: this.model,
       detail: this.detail,
+      configWarning: this.configWarning,
+      availableBackends: [...this.availableBackends],
+      backendPickerOpen: this.backendPickerOpen,
+      lookupConfig: { ...this.lookupConfig },
       badges,
       lookupPaused: this.lookupPaused,
       blockWidth: this.blockWidth,
@@ -881,6 +945,17 @@ export class CoachComposerController {
           frame.state.expanded_height_px >= MIN_EXPANDED_PX
         ) {
           this.rememberedExpandedPx = frame.state.expanded_height_px;
+          const curPx = this.currentBlockPx();
+          if (
+            curPx > RAIL_PX + 10 &&
+            Math.abs(curPx - this.rememberedExpandedPx) >= 4
+          ) {
+            this.blockHeight = this.rememberedExpandedPx;
+            this.host.run("layout.resize", {
+              id: BLOCK_ID,
+              px: this.rememberedExpandedPx,
+            });
+          }
         }
         if (frame.min_herdr_version) {
           this.checkHerdrVersion(frame.min_herdr_version);
@@ -985,8 +1060,11 @@ export class CoachComposerController {
     backend: string;
     model: string;
     lookup_paused: boolean;
+    config_warning?: string | null;
     badges?: string[];
     detail?: string | null;
+    available_backends?: string[];
+    lookup_config?: LookupConfig | null;
   }): void {
     this.health = status.health;
     this.backend = status.backend || this.backend;
@@ -994,6 +1072,31 @@ export class CoachComposerController {
     this.lookupPaused = Boolean(status.lookup_paused);
     this.daemonBadges = Array.isArray(status.badges) ? [...status.badges] : [];
     this.detail = status.detail ?? null;
+    if (
+      Array.isArray(status.available_backends) &&
+      status.available_backends.length > 0
+    ) {
+      this.availableBackends = [...status.available_backends];
+    }
+    if (status.lookup_config) {
+      this.lookupConfig = { ...status.lookup_config };
+    }
+
+    const nextWarning = status.config_warning?.trim() || null;
+    this.configWarning = nextWarning;
+    if (nextWarning) {
+      if (nextWarning !== this.lastToastedConfigWarning) {
+        this.lastToastedConfigWarning = nextWarning;
+        this.host.notifyToast({
+          title: "Coach Config Warning",
+          body: nextWarning,
+          level: "warning",
+          timeout: 5000,
+        });
+      }
+    } else {
+      this.lastToastedConfigWarning = null;
+    }
   }
 
   private sendFrame(frame: ClientFrame): void {
