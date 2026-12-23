@@ -1209,6 +1209,7 @@ async fn supports_concurrent_coach_and_lookup_sessions_on_single_acp_process() {
             max_tokens: 256,
             json_schema_name: "prompt_coaching_v1",
             json_schema: serde_json::json!({}),
+            total_deadline: None,
         };
         let handle = tokio::spawn(async move {
             a_coach
@@ -1235,6 +1236,7 @@ async fn supports_concurrent_coach_and_lookup_sessions_on_single_acp_process() {
             max_tokens: 200,
             json_schema_name: "selection_lookup_v1",
             json_schema: serde_json::json!({}),
+            total_deadline: None,
         };
         let handle = tokio::spawn(async move {
             a_lookup

@@ -328,6 +328,8 @@ struct Scenario {
     mode: String,
     chunks: Vec<String>,
     lookup_chunks: Vec<String>,
+    init_delay_ms: u64,
+    first_chunk_delay_ms: u64,
     chunk_delay_ms: u64,
     slow_prompt_match: Option<String>,
     crash_before_first_chunk_spawns: u64,
@@ -347,6 +349,8 @@ impl Default for Scenario {
             lookup_chunks: vec![
                 "{\"kind\":\"word\",\"headword\":\"idempotent\",\"ipa\":\"/ˌaɪdɛmˈpoʊtənt/\",\"pos\":\"adj.\",\"meaning\":\"幂等的\",\"note\":\"多次执行结果一致\",\"glosses\":[]}".to_string(),
             ],
+            init_delay_ms: 0,
+            first_chunk_delay_ms: 0,
             chunk_delay_ms: 0,
             slow_prompt_match: None,
             crash_before_first_chunk_spawns: 0,
@@ -381,6 +385,12 @@ fn load_scenario(path: &Path) -> Scenario {
             .filter_map(Json::as_str)
             .map(ToString::to_string)
             .collect();
+    }
+    if let Some(ms) = json.get("init_delay_ms").and_then(Json::as_u64) {
+        s.init_delay_ms = ms;
+    }
+    if let Some(ms) = json.get("first_chunk_delay_ms").and_then(Json::as_u64) {
+        s.first_chunk_delay_ms = ms;
     }
     if let Some(ms) = json.get("chunk_delay_ms").and_then(Json::as_u64) {
         s.chunk_delay_ms = ms;
@@ -610,6 +620,9 @@ fn main() {
 
         match method {
             "initialize" => {
+                if scenario.init_delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(scenario.init_delay_ms));
+                }
                 let mut result_fields = vec![
                     ("protocolVersion".into(), Json::Int(1)),
                     (
@@ -878,6 +891,12 @@ fn handle_prompt(
 
     for (idx, chunk) in chunks.iter().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        if idx == 0
+            && scenario.first_chunk_delay_ms > 0
+            && sleep_interruptible(scenario.first_chunk_delay_ms, &cancel_flag)
+        {
             break;
         }
         if idx > 0 && delay_applies && sleep_interruptible(scenario.chunk_delay_ms, &cancel_flag) {
