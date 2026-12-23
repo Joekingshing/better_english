@@ -1,5 +1,7 @@
 pub mod coach_config;
+pub mod secrets;
 pub mod state;
+pub mod watcher;
 
 use anyhow::{anyhow, Result};
 use std::ffi::{OsStr, OsString};

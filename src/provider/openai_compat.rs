@@ -1,12 +1,14 @@
 use crate::config::coach_config::{
     is_loopback_base_url, OpenAiCompatConfig, StructuredOutputMode,
 };
+use crate::config::secrets::resolve_backend_secret;
 use crate::provider::{CoachProvider, CompletionRequest, ProviderError};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Client, StatusCode};
 use serde_json::{Map, Value};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -15,11 +17,26 @@ const DEFAULT_RATE_LIMIT_COOLDOWN_MS: u64 = 5 * 60 * 1000;
 
 pub struct OpenAiCompatAdapter {
     config: OpenAiCompatConfig,
+    coach_home: Option<PathBuf>,
     client: Client,
 }
 
 impl OpenAiCompatAdapter {
     pub fn new(config: OpenAiCompatConfig) -> Result<Self, ProviderError> {
+        Self::build(config, None)
+    }
+
+    pub fn new_with_coach_home(
+        config: OpenAiCompatConfig,
+        coach_home: PathBuf,
+    ) -> Result<Self, ProviderError> {
+        Self::build(config, Some(coach_home))
+    }
+
+    fn build(
+        config: OpenAiCompatConfig,
+        coach_home: Option<PathBuf>,
+    ) -> Result<Self, ProviderError> {
         let mut builder = Client::builder()
             .pool_idle_timeout(Duration::from_secs(90))
             .http2_keep_alive_interval(Duration::from_secs(30))
@@ -38,21 +55,45 @@ impl OpenAiCompatAdapter {
             )
         })?;
 
-        Ok(Self { config, client })
+        Ok(Self {
+            config,
+            coach_home,
+            client,
+        })
     }
 
     fn resolve_api_key(&self) -> Result<Option<String>, ProviderError> {
-        let Some(env_name) = self.config.api_key_env.as_deref() else {
-            return Ok(None);
-        };
-        match std::env::var(env_name) {
-            Ok(val) if !val.trim().is_empty() => Ok(Some(val.trim().to_string())),
-            _ => Err(ProviderError::setup_required(
+        match resolve_backend_secret(
+            self.coach_home.as_deref(),
+            &self.config.name,
+            self.config.api_key_env.as_deref(),
+        ) {
+            Ok(Some(secret)) => Ok(Some(secret.value)),
+            Ok(None) => {
+                if let Some(env_name) = self.config.api_key_env.as_deref() {
+                    Err(ProviderError::setup_required(
+                        format!(
+                            "Missing API key for `{}` (environment variable `{env_name}` or secrets.toml)",
+                            self.config.name
+                        ),
+                        format!(
+                            "Export {env_name} or run `herdr-coach auth set {} --stdin`.",
+                            self.config.name
+                        ),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(err) => Err(ProviderError::setup_required(
                 format!(
-                    "Missing API key environment variable `{env_name}` for backend `{}`",
+                    "Failed to load credentials for `{}` from secrets.toml: {err}",
                     self.config.name
                 ),
-                format!("Export {env_name} in your environment or switch Coach Backend."),
+                format!(
+                    "Run `herdr-coach auth status` or re-save with `herdr-coach auth set {} --stdin`.",
+                    self.config.name
+                ),
             )),
         }
     }

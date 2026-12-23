@@ -2,7 +2,8 @@ pub mod circuit_breaker;
 pub mod discovery;
 pub mod protocol;
 
-use crate::config::coach_config::{AntigravityAcpConfig, AntigravityAuth};
+use crate::config::coach_config::{AntigravityAcpConfig, AntigravityAuthMode};
+use crate::config::secrets::resolve_backend_secret;
 use crate::engine::prompt::SYSTEM_PROMPT_V1;
 use crate::provider::acp::circuit_breaker::CircuitBreaker;
 use crate::provider::acp::protocol::{
@@ -284,23 +285,24 @@ impl AdapterInner {
 
     fn resolve_gemini_api_key(&self) -> Result<Option<String>, ProviderError> {
         match self.config.auth {
-            AntigravityAuth::AgyLogin => Ok(None),
-            AntigravityAuth::GeminiApiKey => {
+            AntigravityAuthMode::AgyLogin => Ok(None),
+            AntigravityAuthMode::GeminiApiKey => {
                 // Spec §6.2 credential precedence: GEMINI_API_KEY env > secrets.toml.
-                if let Ok(val) = std::env::var("GEMINI_API_KEY") {
-                    if !val.trim().is_empty() {
-                        return Ok(Some(val.trim().to_string()));
-                    }
+                match resolve_backend_secret(
+                    Some(&self.config.coach_home),
+                    "antigravity",
+                    Some("GEMINI_API_KEY"),
+                ) {
+                    Ok(Some(secret)) => Ok(Some(secret.value)),
+                    Ok(None) => Err(ProviderError::setup_required(
+                        "Missing GEMINI_API_KEY for Antigravity ACP (`auth = \"gemini-api-key\"`)",
+                        "Export GEMINI_API_KEY, run `herdr-coach auth set antigravity --stdin`, or switch auth to \"agy-login\".",
+                    )),
+                    Err(err) => Err(ProviderError::setup_required(
+                        format!("Failed to read secrets.toml for Antigravity ACP: {err}"),
+                        "Run `herdr-coach auth status` or export GEMINI_API_KEY.",
+                    )),
                 }
-                if let Some(ref key) = self.config.secrets_api_key {
-                    if !key.trim().is_empty() {
-                        return Ok(Some(key.trim().to_string()));
-                    }
-                }
-                Err(ProviderError::setup_required(
-                    "Missing GEMINI_API_KEY for Antigravity ACP (`auth = \"gemini-api-key\"`)",
-                    "Export GEMINI_API_KEY, run `herdr-coach auth set antigravity`, or switch auth to \"agy-login\".",
-                ))
             }
         }
     }
@@ -863,6 +865,10 @@ impl CoachProvider for AntigravityAcpAdapter {
         self.circuit_breaker_open()
     }
 
+    async fn warm_up(&self) {
+        let _ = self.warmup().await;
+    }
+
     async fn shutdown(&self) {
         let proc = {
             let mut st = self.inner.state.lock().expect("adapter state lock poisoned");
@@ -1020,7 +1026,7 @@ async fn create_configured_session(
     // authenticate once if `session/new` responded with -32000.
     if let Err(RpcFailure::Rpc(ref rpc_err)) = res {
         if rpc_err.code == ACP_AUTH_ERROR_CODE
-            && config.auth == AntigravityAuth::GeminiApiKey
+            && config.auth == AntigravityAuthMode::GeminiApiKey
             && proc.advertises_gemini_api_key_auth.load(Ordering::SeqCst)
         {
             let auth_res = proc

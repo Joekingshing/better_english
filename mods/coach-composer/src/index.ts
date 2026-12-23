@@ -711,15 +711,19 @@ export default class CoachComposerView extends View {
                 .items_center()
                 .cursor_pointer()
                 .on_click(() => {
-                  if (snap.health === "error") {
+                  if (!snap.connected && snap.health === "error") {
                     this.controller.triggerReconnect();
+                  } else {
+                    this.controller.openBackendPicker();
                   }
                 })
                 .child(div().size(7).rounded(4).flex_none().bg(dotColor))
                 .child(
                   div()
                     .text_size(11)
-                    .text_color(t.muted)
+                    .text_color(
+                      snap.health === "warning" ? t.working : t.muted,
+                    )
                     .child(snap.detail ?? statusLabel),
                 ),
             ),
@@ -800,15 +804,19 @@ export default class CoachComposerView extends View {
                   .items_center()
                   .cursor_pointer()
                   .on_click(() => {
-                    if (snap.health === "error") {
+                    if (!snap.connected && snap.health === "error") {
                       this.controller.triggerReconnect();
+                    } else {
+                      this.controller.toggleBackendPicker();
                     }
                   })
                   .child(div().size(7).rounded(4).flex_none().bg(dotColor))
                   .child(
                     div()
                       .text_size(11)
-                      .text_color(t.muted)
+                      .text_color(
+                        snap.health === "warning" ? t.working : t.muted,
+                      )
                       .child(snap.detail ?? statusLabel),
                   ),
               )
@@ -842,6 +850,69 @@ export default class CoachComposerView extends View {
               .on_click(() => this.controller.toggleLookupPaused())
               .child(snap.lookupPaused ? "Lookup: Paused" : "Lookup: On"),
           ),
+      )
+      // Inline Switch Coach Backend picker (opened via Command Palette or status click)
+      .when(snap.backendPickerOpen, (el) =>
+        el.child(
+          h_flex()
+            .id("coach-backend-picker")
+            .flex_none()
+            .px(10)
+            .py(5)
+            .gap(6)
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .border_b(1)
+            .border_color(t.border)
+            .bg(t.raised)
+            .child(
+              h_flex()
+                .gap(5)
+                .flex_wrap()
+                .items_center()
+                .child(
+                  div()
+                    .text_size(11)
+                    .font_medium()
+                    .text_color(t.muted)
+                    .child("Switch Coach Backend:"),
+                )
+                .children(
+                  snap.availableBackends.map((name) => {
+                    const active = name === snap.backend;
+                    return div()
+                      .id(`coach-backend-opt-${name}`)
+                      .px(7)
+                      .py(2)
+                      .rounded(5)
+                      .border_1()
+                      .border_color(active ? t.accent : t.border)
+                      .bg(active ? t.selected : t.surface)
+                      .text_size(11)
+                      .text_color(active ? t.accent : t.foreground)
+                      .when(active, (s) => s.font_semibold())
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover))
+                      .on_click(() => this.controller.selectBackend(name))
+                      .child(active ? `✓ ${name}` : name);
+                  }),
+                ),
+            )
+            .child(
+              div()
+                .id("coach-backend-picker-close")
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .text_size(11)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click(() => this.controller.closeBackendPicker())
+                .child("×"),
+            ),
+        ),
       )
       // Fixed side-by-side Split body
       .child(

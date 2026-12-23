@@ -1,7 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
 use herdr_coach::assets::PROTOCOL_VERSION;
 use herdr_coach::config::coach_config::{
-    load_coach_config_with_discovery, AntigravityAuth, ResolvedBackend,
+    load_coach_config_with_discovery, AntigravityAuthMode, ResolvedBackend,
 };
 use herdr_coach::engine::prompt::SYSTEM_PROMPT_V1;
 use herdr_coach::provider::acp::discovery::{discover_agy_binary_with, AgyDiscoveryEnv};
@@ -142,7 +142,6 @@ fn discovers_agy_in_strict_order_binary_path_then_path_then_os_defaults_without_
 #[test]
 fn auto_backend_selects_antigravity_with_gemini_helium_defaults_when_found_else_setup_required() {
     let sandbox = TempDir::new().unwrap();
-    let coach_home = sandbox.path().join("coach-home");
     let bin_name = if cfg!(windows) { "agy.exe" } else { "agy" };
     let fake_agy = sandbox.path().join("bin").join(bin_name);
     touch_executable(&fake_agy);
@@ -154,19 +153,18 @@ fn auto_backend_selects_antigravity_with_gemini_helium_defaults_when_found_else_
         unix_system_candidates: Vec::new(),
     };
 
-    // Empty config (implicit `[coach].backend = "auto"`) picks AntigravityAcp with defaults.
-    let loaded = load_coach_config_with_discovery(&coach_home, "", &env_found);
+    // Empty config (implicit `[coach].backend = "auto"`) picks Antigravity with defaults.
+    let loaded = load_coach_config_with_discovery("", &env_found);
     assert!(loaded.config_warning.is_none());
     match loaded.backend {
-        ResolvedBackend::AntigravityAcp(cfg) => {
-            assert_eq!(cfg.name, "antigravity");
-            assert_eq!(cfg.binary_path, fake_agy);
+        ResolvedBackend::Antigravity(cfg) => {
+            assert!(cfg.from_auto);
+            assert_eq!(cfg.resolved_binary, Some(fake_agy));
             assert_eq!(cfg.model, "gemini-helium");
             assert_eq!(cfg.thought_level, "low");
-            assert_eq!(cfg.auth, AntigravityAuth::AgyLogin);
-            assert_eq!(cfg.coach_home, coach_home);
+            assert_eq!(cfg.auth, AntigravityAuthMode::AgyLogin);
         }
-        other => panic!("expected AntigravityAcp for auto when agy exists, got {other:?}"),
+        other => panic!("expected Antigravity for auto when agy exists, got {other:?}"),
     }
 
     // Explicit overrides under [backends.antigravity] apply cleanly.
@@ -185,17 +183,16 @@ auth = "gemini-api-key"
 "#,
         serde_json::to_string(&custom_bin.to_string_lossy().to_string()).unwrap()
     );
-    let loaded_override =
-        load_coach_config_with_discovery(&coach_home, &toml_override, &env_found);
+    let loaded_override = load_coach_config_with_discovery(&toml_override, &env_found);
     assert!(loaded_override.config_warning.is_none());
     match loaded_override.backend {
-        ResolvedBackend::AntigravityAcp(cfg) => {
-            assert_eq!(cfg.binary_path, custom_bin);
+        ResolvedBackend::Antigravity(cfg) => {
+            assert_eq!(cfg.resolved_binary, Some(custom_bin));
             assert_eq!(cfg.model, "gemini-4-hydrogen");
             assert_eq!(cfg.thought_level, "medium");
-            assert_eq!(cfg.auth, AntigravityAuth::GeminiApiKey);
+            assert_eq!(cfg.auth, AntigravityAuthMode::GeminiApiKey);
         }
-        other => panic!("expected overridden AntigravityAcp, got {other:?}"),
+        other => panic!("expected overridden Antigravity, got {other:?}"),
     }
 
     // When agy is NOT found, `[coach].backend = "auto"` reports Unconfigured (setup_required).
@@ -205,7 +202,7 @@ auth = "gemini-api-key"
         local_app_data: Some(sandbox.path().join("empty-localappdata")),
         unix_system_candidates: Vec::new(),
     };
-    let loaded_missing = load_coach_config_with_discovery(&coach_home, "", &env_missing);
+    let loaded_missing = load_coach_config_with_discovery("", &env_missing);
     assert!(loaded_missing.config_warning.is_none());
     match loaded_missing.backend {
         ResolvedBackend::Unconfigured {
@@ -1187,8 +1184,7 @@ async fn supports_concurrent_coach_and_lookup_sessions_on_single_acp_process() {
         binary_path: fake.bin_path.clone(),
         model: "gemini-helium".to_string(),
         thought_level: "low".to_string(),
-        auth: AntigravityAuth::AgyLogin,
-        secrets_api_key: None,
+        auth: AntigravityAuthMode::AgyLogin,
         coach_home,
         timeouts: TimeoutConfig {
             warmup_ms: 5_000,

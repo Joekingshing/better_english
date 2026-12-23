@@ -1,5 +1,5 @@
 use crate::assets::DAEMON_VERSION;
-use crate::config::coach_config::AntigravityAuth;
+use crate::config::coach_config::AntigravityAuthMode;
 use crate::provider::ProviderError;
 use serde_json::{json, Value};
 
@@ -209,7 +209,7 @@ fn extract_chunk_text(content: Option<&Value>) -> String {
     String::new()
 }
 
-pub fn map_acp_rpc_error(err: &RpcError, auth: AntigravityAuth) -> ProviderError {
+pub fn map_acp_rpc_error(err: &RpcError, auth: AntigravityAuthMode) -> ProviderError {
     let data_text = err
         .data
         .as_ref()
@@ -235,10 +235,10 @@ pub fn map_acp_rpc_error(err: &RpcError, auth: AntigravityAuth) -> ProviderError
         || combined_upper.contains("AUTHENTICATION REQUIRED")
     {
         let hint = match auth {
-            AntigravityAuth::AgyLogin => {
+            AntigravityAuthMode::AgyLogin => {
                 "Run `agy login` in your terminal to sign in, then retry (or switch Coach Backend)."
             }
-            AntigravityAuth::GeminiApiKey => {
+            AntigravityAuthMode::GeminiApiKey => {
                 "Verify GEMINI_API_KEY (or run `agy login` / set auth = \"agy-login\"), then retry."
             }
         };
