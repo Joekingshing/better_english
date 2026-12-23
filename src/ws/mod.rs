@@ -9,6 +9,7 @@ use crate::config::state::{PersistedState, UiState};
 use crate::config::watcher::{spawn_config_watcher, DEFAULT_RELOAD_DEBOUNCE};
 use crate::engine::lookup::LookupInput;
 use crate::engine::CoachEngine;
+use crate::provider::acp::AcpHealth;
 use crate::provider::build_provider_for_backend;
 use crate::ws::protocol::{
     constant_time_eq, AuthErrorCode, ClientFrame, DaemonHealth, DaemonStatus, RequestLane,
@@ -56,10 +57,21 @@ struct SharedHub {
     active_config: Mutex<LoadedCoachConfig>,
     last_secrets_bytes: Mutex<Option<Vec<u8>>>,
     engine: RwLock<Arc<CoachEngine>>,
+    acp_health_task: Mutex<Option<JoinHandle<()>>>,
     broadcast_tx: broadcast::Sender<ServerFrame>,
     active_clients: AtomicUsize,
     activity_gen: AtomicU64,
     idle_notify: Notify,
+}
+
+impl Drop for SharedHub {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.acp_health_task.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
 }
 
 fn read_secrets_bytes(coach_home: &std::path::Path) -> Option<Vec<u8>> {
@@ -92,7 +104,7 @@ fn build_status_from_loaded(
 }
 
 impl SharedHub {
-    fn new(config: &WsServerConfig) -> Self {
+    fn new(config: &WsServerConfig) -> (Self, Option<watch::Receiver<AcpHealth>>) {
         let persisted = PersistedState::load(&config.coach_home);
         let loaded = load_coach_config(&config.coach_home);
         let built = build_provider_for_backend(&config.coach_home, &loaded.backend);
@@ -105,7 +117,7 @@ impl SharedHub {
         let secrets_bytes = read_secrets_bytes(&config.coach_home);
 
         let (broadcast_tx, _) = broadcast::channel(64);
-        Self {
+        let hub = Self {
             token: config.token.clone(),
             coach_home: config.coach_home.clone(),
             auth_timeout: config.auth_timeout,
@@ -114,15 +126,65 @@ impl SharedHub {
             active_config: Mutex::new(loaded),
             last_secrets_bytes: Mutex::new(secrets_bytes),
             engine: RwLock::new(built.engine),
+            acp_health_task: Mutex::new(None),
             broadcast_tx,
             active_clients: AtomicUsize::new(0),
             activity_gen: AtomicU64::new(0),
             idle_notify: Notify::new(),
-        }
+        };
+        (hub, built.acp_health_rx)
     }
 
     fn current_engine(&self) -> Arc<CoachEngine> {
         Arc::clone(&self.engine.read().expect("engine lock poisoned"))
+    }
+
+    fn apply_acp_health(&self, acp_health: AcpHealth) {
+        let updated = {
+            let mut status = self.status.lock().expect("status lock poisoned");
+            // Never overwrite an active Amber config parse warning.
+            if status.config_warning.is_some() {
+                return;
+            }
+            match acp_health {
+                AcpHealth::Warming => {
+                    status.health = DaemonHealth::Warming;
+                    status.detail = Some("Warming up Coach Backend...".to_string());
+                }
+                AcpHealth::Ready => {
+                    status.health = DaemonHealth::Ready;
+                    status.detail = None;
+                }
+                AcpHealth::Error(msg) => {
+                    status.health = DaemonHealth::Error;
+                    status.detail = Some(msg);
+                }
+            }
+            status.clone()
+        };
+        let _ = self.broadcast_tx.send(ServerFrame::from_status(&updated));
+    }
+
+    fn attach_acp_health_watcher(self: &Arc<Self>, health_rx: Option<watch::Receiver<AcpHealth>>) {
+        let mut slot = self
+            .acp_health_task
+            .lock()
+            .expect("acp_health_task lock poisoned");
+        if let Some(prev) = slot.take() {
+            prev.abort();
+        }
+        if let Some(mut rx) = health_rx {
+            let weak_hub = Arc::downgrade(self);
+            *slot = Some(tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let latest = rx.borrow().clone();
+                    let Some(hub) = weak_hub.upgrade() else {
+                        break;
+                    };
+                    hub.apply_acp_health(latest);
+                }
+            }));
+        }
     }
 
     fn snapshot(&self) -> (UiState, DaemonStatus) {
@@ -168,9 +230,14 @@ impl SharedHub {
 
     /// Atomically applies a validated `LoadedCoachConfig`, swapping the live provider
     /// (gracefully shutting down the previous provider and warming the new one) and
-    /// broadcasting `status.update`.
-    fn swap_to_validated_config(&self, new_cfg: LoadedCoachConfig, force_broadcast: bool) {
+    /// broadcasting `status.update`. Also resets an open ACP circuit breaker on reload.
+    fn swap_to_validated_config(
+        self: &Arc<Self>,
+        new_cfg: LoadedCoachConfig,
+        force_broadcast: bool,
+    ) {
         let new_secrets_bytes = read_secrets_bytes(&self.coach_home);
+        let circuit_open = self.current_engine().is_circuit_breaker_open();
 
         let unchanged = {
             let cur_cfg = self.active_config.lock().expect("active_config poisoned");
@@ -182,6 +249,7 @@ impl SharedHub {
             *cur_cfg == new_cfg
                 && *cur_secrets == new_secrets_bytes
                 && cur_status.config_warning.is_none()
+                && !circuit_open
         };
         if unchanged && !force_broadcast {
             return;
@@ -207,6 +275,8 @@ impl SharedHub {
             .expect("last_secrets_bytes poisoned") = new_secrets_bytes;
         *self.status.lock().expect("status lock poisoned") = new_status.clone();
 
+        self.attach_acp_health_watcher(built.acp_health_rx);
+
         let new_engine = built.engine;
         tokio::spawn(async move {
             old_engine.shutdown().await;
@@ -220,7 +290,7 @@ impl SharedHub {
     /// On invalid TOML, schema error, or disallowed plaintext `api_key`, preserves the
     /// last known-good active `CoachEngine`, sets the rail dot to Amber warning, and
     /// broadcasts `status.update` with `config_warning`.
-    fn reload_from_disk(&self) {
+    fn reload_from_disk(self: &Arc<Self>) {
         match load_coach_config_strict(&self.coach_home) {
             Ok(valid_cfg) => {
                 self.swap_to_validated_config(valid_cfg, false);
@@ -244,7 +314,7 @@ impl SharedHub {
     /// comment-preserving `toml_edit`, swaps the live provider, and broadcasts `status.update`.
     /// On validation error, leaves `config.toml` and active provider untouched and returns
     /// a targeted warning `ServerFrame` for the requesting client.
-    fn apply_backend_switch(&self, backend: &str) -> Option<ServerFrame> {
+    fn apply_backend_switch(self: &Arc<Self>, backend: &str) -> Option<ServerFrame> {
         match update_backend_in_config_toml(&self.coach_home, backend) {
             Ok(new_cfg) => {
                 self.swap_to_validated_config(new_cfg, true);
@@ -283,11 +353,13 @@ impl Drop for ActiveClientGuard {
     }
 }
 
-struct AbortOnDrop(JoinHandle<()>);
+struct AbortOnDrop(Vec<JoinHandle<()>>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        for handle in &self.0 {
+            handle.abort();
+        }
     }
 }
 
@@ -295,31 +367,35 @@ impl RunningWsServer {
     pub async fn start(config: WsServerConfig) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
-        let hub = Arc::new(SharedHub::new(&config));
+        let (raw_hub, initial_acp_health_rx) = SharedHub::new(&config);
+        let hub = Arc::new(raw_hub);
         let idle_grace = config.idle_grace;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+        let mut background_tasks = Vec::new();
+        hub.attach_acp_health_watcher(initial_acp_health_rx);
+
         // Non-blocking warm-up of the initial active provider.
         let initial_engine = hub.current_engine();
-        tokio::spawn(async move {
+        background_tasks.push(tokio::spawn(async move {
             initial_engine.warm_up().await;
-        });
+        }));
 
         // Start ~300 ms debounced config.toml / secrets.toml hot-reload watcher.
         let watcher_hub = Arc::clone(&hub);
-        let watcher_guard = spawn_config_watcher(
+        if let Ok(watcher_handle) = spawn_config_watcher(
             config.coach_home.clone(),
             DEFAULT_RELOAD_DEBOUNCE,
             shutdown_rx.clone(),
             move || {
                 watcher_hub.reload_from_disk();
             },
-        )
-        .ok()
-        .map(AbortOnDrop);
+        ) {
+            background_tasks.push(watcher_handle);
+        }
 
         let handle = tokio::spawn(async move {
-            let _watcher_guard = watcher_guard;
+            let _bg_guard = AbortOnDrop(background_tasks);
             let mut armed_gen = hub.activity_gen.load(Ordering::SeqCst);
             let mut idle_deadline: Option<Instant> = Some(Instant::now() + idle_grace);
 
@@ -374,6 +450,7 @@ impl RunningWsServer {
                 }
             }
 
+            hub.attach_acp_health_watcher(None);
             hub.current_engine().shutdown().await;
             Ok(())
         });

@@ -16,6 +16,11 @@ async fn start_server(
     auth_timeout: Duration,
     idle_grace: Duration,
 ) -> RunningWsServer {
+    // Keep WS server protocol tests hermetic regardless of whether host `agy` is installed.
+    let cfg_path = coach_home.path().join("config.toml");
+    if !cfg_path.exists() {
+        std::fs::write(&cfg_path, "[coach]\nbackend = \"ollama\"\n").unwrap();
+    }
     RunningWsServer::start(WsServerConfig {
         token: test_token(),
         coach_home: coach_home.path().to_path_buf(),

@@ -1,7 +1,12 @@
+pub mod acp;
 pub mod openai_compat;
 
-use crate::config::coach_config::{check_backend_readiness, BackendReadiness, ResolvedBackend};
+use crate::config::coach_config::{
+    check_backend_readiness, discover_agy_binary, AntigravityAcpConfig, BackendReadiness,
+    ResolvedBackend,
+};
 use crate::engine::CoachEngine;
+use crate::provider::acp::{AcpHealth, AntigravityAcpAdapter};
 use crate::provider::openai_compat::OpenAiCompatAdapter;
 use crate::ws::protocol::DaemonHealth;
 use async_trait::async_trait;
@@ -9,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +130,14 @@ pub trait CoachProvider: Send + Sync {
         false
     }
 
+    /// Resets any open process circuit breaker (e.g. on manual retry, config reload, or doctor).
+    fn reset_circuit_breaker(&self) {}
+
+    /// Returns true if the provider's circuit breaker is currently open.
+    fn is_circuit_breaker_open(&self) -> bool {
+        false
+    }
+
     /// Optional non-blocking startup warm-up hook (e.g. spawning persistent `agy acp`
     /// and pre-initializing 1 standby session).
     async fn warm_up(&self) {}
@@ -147,11 +160,11 @@ pub struct BuiltProvider {
     pub engine: Arc<CoachEngine>,
     pub health: DaemonHealth,
     pub detail: Option<String>,
+    pub acp_health_rx: Option<watch::Receiver<AcpHealth>>,
 }
 
 /// Clean provider-factory seam used on daemon startup, `config.toml` hot-reload, and
-/// explicit `backend.switch` swaps. Ticket #20 (`AntigravityAcpAdapter`) plugs directly
-/// into the `ResolvedBackend::Antigravity` match arm.
+/// explicit `backend.switch` swaps.
 pub fn build_provider_for_backend(coach_home: &Path, backend: &ResolvedBackend) -> BuiltProvider {
     match backend {
         ResolvedBackend::OpenAiCompat(oai_cfg) => {
@@ -172,30 +185,57 @@ pub fn build_provider_for_backend(coach_home: &Path, backend: &ResolvedBackend) 
                         engine: Arc::new(CoachEngine::with_provider(provider)),
                         health,
                         detail,
+                        acp_health_rx: None,
                     }
                 }
                 Err(err) => BuiltProvider {
                     engine: Arc::new(CoachEngine::unconfigured(err.message.clone(), err.hint)),
                     health: DaemonHealth::Error,
                     detail: Some(err.message),
+                    acp_health_rx: None,
                 },
             }
         }
-        ResolvedBackend::Antigravity(_agy_cfg) => {
+        ResolvedBackend::Antigravity(agy_cfg) => {
             match check_backend_readiness(coach_home, backend) {
                 BackendReadiness::MissingPrereq { message, hint } => BuiltProvider {
                     engine: Arc::new(CoachEngine::unconfigured(message.clone(), hint.clone())),
                     health: DaemonHealth::Error,
                     detail: Some(format!("{message} — {hint}")),
+                    acp_health_rx: None,
                 },
                 BackendReadiness::Ready => {
-                    // Seam for Ticket #20: instantiate `AntigravityAcpAdapter` here once merged.
-                    let reason = "AntigravityAcpAdapter is not wired in this build".to_string();
-                    let hint = "Switch Coach Backend with `herdr-coach use <name>` or upgrade once Antigravity ACP is merged.".to_string();
+                    let Some(binary_path) = agy_cfg
+                        .resolved_binary
+                        .clone()
+                        .or_else(|| discover_agy_binary(agy_cfg.binary_path.as_deref()))
+                    else {
+                        let reason = "Antigravity CLI (`agy`) not found".to_string();
+                        let hint = "Install Antigravity CLI (`agy`) or switch Coach Backend."
+                            .to_string();
+                        return BuiltProvider {
+                            engine: Arc::new(CoachEngine::unconfigured(reason.clone(), hint)),
+                            health: DaemonHealth::Error,
+                            detail: Some(reason),
+                            acp_health_rx: None,
+                        };
+                    };
+                    let adapter = Arc::new(AntigravityAcpAdapter::new(AntigravityAcpConfig {
+                        name: "antigravity".to_string(),
+                        binary_path,
+                        model: agy_cfg.model.clone(),
+                        thought_level: agy_cfg.thought_level.clone(),
+                        auth: agy_cfg.auth,
+                        coach_home: coach_home.to_path_buf(),
+                        timeouts: agy_cfg.timeouts.clone(),
+                    }));
+                    let health_rx = adapter.subscribe_health();
+                    let provider: Arc<dyn CoachProvider> = adapter;
                     BuiltProvider {
-                        engine: Arc::new(CoachEngine::unconfigured(reason.clone(), hint)),
-                        health: DaemonHealth::Error,
-                        detail: Some(reason),
+                        engine: Arc::new(CoachEngine::with_provider(provider)),
+                        health: DaemonHealth::Warming,
+                        detail: Some("Warming up Coach Backend...".to_string()),
+                        acp_health_rx: Some(health_rx),
                     }
                 }
             }
@@ -218,6 +258,7 @@ pub fn build_provider_for_backend(coach_home: &Path, backend: &ResolvedBackend) 
                 engine: Arc::new(CoachEngine::unconfigured(reason.clone(), hint.clone())),
                 health,
                 detail,
+                acp_health_rx: None,
             }
         }
     }

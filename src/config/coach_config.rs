@@ -1,4 +1,5 @@
 use crate::config::secrets::{mask_secret, resolve_backend_secret, SecretSource};
+use crate::provider::acp::discovery::{discover_agy_binary_with, AgyDiscoveryEnv};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -73,9 +74,10 @@ impl StructuredOutputMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AntigravityAuthMode {
+    #[default]
     AgyLogin,
     GeminiApiKey,
 }
@@ -131,11 +133,25 @@ impl Default for LookupConfig {
 pub struct AntigravityConfig {
     pub model: String,
     pub thought_level: String,
+    /// Raw user-configured `[backends.antigravity].binary_path`, if any.
     pub binary_path: Option<String>,
+    /// Host-native `agy` binary discovered at config resolution time.
+    pub resolved_binary: Option<PathBuf>,
     pub auth: AntigravityAuthMode,
     pub timeouts: TimeoutConfig,
     /// True when resolved via `[coach].backend = "auto"` rather than explicit `"antigravity"`.
     pub from_auto: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityAcpConfig {
+    pub name: String,
+    pub binary_path: PathBuf,
+    pub model: String,
+    pub thought_level: String,
+    pub auth: AntigravityAuthMode,
+    pub coach_home: PathBuf,
+    pub timeouts: TimeoutConfig,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,13 +172,13 @@ pub enum ResolvedBackend {
     Antigravity(AntigravityConfig),
     /// Configured OpenAI-compatible HTTP/SSE backend (preset or custom).
     OpenAiCompat(OpenAiCompatConfig),
-    /// No active backend configured yet (e.g. `auto` without `agy`, or invalid config).
+    /// No usable backend configured or discovered (reports `setup_required`).
     Unconfigured {
         backend: String,
         model: String,
         reason: String,
         hint: String,
-        /// True when no config.toml exists yet (keeps walking-skeleton default healthy).
+        /// Reserved for legacy compatibility (false for missing `agy`).
         is_default_auto: bool,
     },
 }
@@ -392,68 +408,7 @@ fn toml_table_to_json_map(table: &toml::Table) -> Map<String, Value> {
 /// `backends.antigravity.binary_path` > process `PATH` > OS default install paths.
 /// When an explicit `binary_path` is provided and does not exist, returns `None`.
 pub fn discover_agy_binary(explicit_path: Option<&str>) -> Option<PathBuf> {
-    if let Some(explicit) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(explicit);
-        return p.is_file().then_some(p);
-    }
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            #[cfg(windows)]
-            let candidates = ["agy.exe", "agy.cmd", "agy"];
-            #[cfg(not(windows))]
-            let candidates = ["agy"];
-
-            for name in candidates {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            let local_bin = PathBuf::from(home).join(".local/bin/agy");
-            if local_bin.is_file() {
-                return Some(local_bin);
-            }
-        }
-        for fixed in ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"] {
-            let p = PathBuf::from(fixed);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            let local_bin = PathBuf::from(home).join(".local/bin/agy");
-            if local_bin.is_file() {
-                return Some(local_bin);
-            }
-        }
-        let usr_local = PathBuf::from("/usr/local/bin/agy");
-        if usr_local.is_file() {
-            return Some(usr_local);
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            let candidate = PathBuf::from(local_app_data).join("agy").join("bin").join("agy.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    None
+    crate::provider::acp::discovery::discover_agy_binary(explicit_path.map(Path::new))
 }
 
 /// Checks for forbidden plaintext `api_key` keys anywhere in `config.toml`.
@@ -496,13 +451,21 @@ pub fn config_path(coach_home: &Path) -> PathBuf {
 /// Strictly parses and validates `config.toml` content.
 /// Used by hot-reload (to retain last known-good on invalid edits), `config show`, and `use`.
 pub fn parse_coach_config_strict(raw_text: &str) -> std::result::Result<LoadedCoachConfig, String> {
+    let discovery = AgyDiscoveryEnv::from_system();
+    parse_coach_config_strict_with_discovery(raw_text, &discovery)
+}
+
+pub fn parse_coach_config_strict_with_discovery(
+    raw_text: &str,
+    discovery: &AgyDiscoveryEnv,
+) -> std::result::Result<LoadedCoachConfig, String> {
     detect_plaintext_api_key(raw_text)?;
 
     let parsed: RawConfigFile =
         toml::from_str(raw_text).map_err(|err| format!("config.toml schema error: {err}"))?;
 
     validate_raw_config(&parsed)?;
-    resolve_parsed_config(&parsed, false)
+    resolve_parsed_config(&parsed, discovery)
 }
 
 fn validate_raw_config(parsed: &RawConfigFile) -> std::result::Result<(), String> {
@@ -575,9 +538,37 @@ fn collect_available_backends(parsed: &RawConfigFile) -> Vec<String> {
     out
 }
 
+fn build_antigravity_config(
+    ov: Option<&RawBackendOverride>,
+    timeouts: TimeoutConfig,
+    discovery: &AgyDiscoveryEnv,
+    from_auto: bool,
+) -> AntigravityConfig {
+    let binary_path = ov
+        .and_then(|o| o.binary_path.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let resolved_binary = discover_agy_binary_with(binary_path.as_deref().map(Path::new), discovery);
+    AntigravityConfig {
+        model: ov
+            .and_then(|o| o.model.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_ANTIGRAVITY_MODEL.to_string()),
+        thought_level: ov
+            .and_then(|o| o.thought_level.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_ANTIGRAVITY_THOUGHT_LEVEL.to_string()),
+        binary_path,
+        resolved_binary,
+        auth: ov.and_then(|o| o.auth).unwrap_or_default(),
+        timeouts,
+        from_auto,
+    }
+}
+
 fn resolve_parsed_config(
     parsed: &RawConfigFile,
-    is_missing_file: bool,
+    discovery: &AgyDiscoveryEnv,
 ) -> std::result::Result<LoadedCoachConfig, String> {
     let lookup = build_lookup_config(&parsed.lookup);
     let available_backends = collect_available_backends(parsed);
@@ -585,13 +576,33 @@ fn resolve_parsed_config(
 
     if backend_name.is_empty() || backend_name == "auto" {
         let timeouts = build_timeouts(&parsed.timeouts, DEFAULT_TTFT_MS);
+        let agy_cfg = build_antigravity_config(
+            parsed.backends.get("antigravity"),
+            timeouts.clone(),
+            discovery,
+            true,
+        );
+        if agy_cfg.resolved_binary.is_some() {
+            return Ok(LoadedCoachConfig {
+                backend: ResolvedBackend::Antigravity(agy_cfg),
+                lookup,
+                timeouts,
+                available_backends,
+                config_warning: None,
+            });
+        }
+        let reason = match agy_cfg.binary_path.as_deref() {
+            Some(p) => format!("Antigravity CLI (`agy`) not found at configured binary_path `{p}`"),
+            None => "Antigravity CLI (`agy`) not found in PATH or default install locations"
+                .to_string(),
+        };
         return Ok(LoadedCoachConfig {
             backend: ResolvedBackend::Unconfigured {
                 backend: "auto".to_string(),
                 model: String::new(),
-                reason: "Coach Backend `auto` requires Antigravity ACP or an explicit OpenAI-compatible backend".to_string(),
-                hint: "Run `herdr-coach use <backend>` (e.g. deepseek, openai, gemini, ollama, llama-server) or install `agy`.".to_string(),
-                is_default_auto: is_missing_file || backend_name == "auto" || backend_name.is_empty(),
+                reason,
+                hint: "Install Antigravity CLI (`agy`), set [backends.antigravity].binary_path, or run `herdr-coach use <backend>`.".to_string(),
+                is_default_auto: false,
             },
             lookup,
             timeouts,
@@ -601,26 +612,13 @@ fn resolve_parsed_config(
     }
 
     if backend_name == "antigravity" {
-        let ov = parsed.backends.get("antigravity");
         let timeouts = build_timeouts(&parsed.timeouts, DEFAULT_TTFT_MS);
-        let cfg = AntigravityConfig {
-            model: ov
-                .and_then(|o| o.model.clone())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_ANTIGRAVITY_MODEL.to_string()),
-            thought_level: ov
-                .and_then(|o| o.thought_level.clone())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_ANTIGRAVITY_THOUGHT_LEVEL.to_string()),
-            binary_path: ov
-                .and_then(|o| o.binary_path.clone())
-                .filter(|s| !s.trim().is_empty()),
-            auth: ov
-                .and_then(|o| o.auth)
-                .unwrap_or(AntigravityAuthMode::AgyLogin),
-            timeouts: timeouts.clone(),
-            from_auto: false,
-        };
+        let cfg = build_antigravity_config(
+            parsed.backends.get("antigravity"),
+            timeouts.clone(),
+            discovery,
+            false,
+        );
         return Ok(LoadedCoachConfig {
             backend: ResolvedBackend::Antigravity(cfg),
             lookup,
@@ -745,13 +743,11 @@ fn resolve_parsed_config(
 /// Loads `config.toml` from `<coachHome>/config.toml` and resolves the active
 /// Coach Backend configuration, `[lookup]`, `[timeouts]`, and built-in presets.
 pub fn load_coach_config(coach_home: &Path) -> LoadedCoachConfig {
+    let discovery = AgyDiscoveryEnv::from_system();
     let path = config_path(coach_home);
     let raw_text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return resolve_parsed_config(&RawConfigFile::default(), true)
-                .expect("default config is always valid");
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => {
             return LoadedCoachConfig {
                 backend: ResolvedBackend::Unconfigured {
@@ -769,11 +765,19 @@ pub fn load_coach_config(coach_home: &Path) -> LoadedCoachConfig {
         }
     };
 
-    load_coach_config_from_str(&raw_text)
+    load_coach_config_with_discovery(&raw_text, &discovery)
 }
 
 pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
-    match parse_coach_config_strict(raw_text) {
+    let discovery = AgyDiscoveryEnv::from_system();
+    load_coach_config_with_discovery(raw_text, &discovery)
+}
+
+pub fn load_coach_config_with_discovery(
+    raw_text: &str,
+    discovery: &AgyDiscoveryEnv,
+) -> LoadedCoachConfig {
+    match parse_coach_config_strict_with_discovery(raw_text, discovery) {
         Ok(loaded) => loaded,
         Err(err_msg) => LoadedCoachConfig {
             backend: ResolvedBackend::Unconfigured {
@@ -794,22 +798,27 @@ pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
 /// Loads and validates `config.toml` strictly for hot-reload and CLI commands.
 /// A missing `config.toml` is treated as the valid default configuration.
 pub fn load_coach_config_strict(coach_home: &Path) -> std::result::Result<LoadedCoachConfig, String> {
+    let discovery = AgyDiscoveryEnv::from_system();
     let path = config_path(coach_home);
     let raw_text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return resolve_parsed_config(&RawConfigFile::default(), true);
+            return resolve_parsed_config(&RawConfigFile::default(), &discovery);
         }
         Err(err) => return Err(format!("Failed to read config.toml: {err}")),
     };
-    parse_coach_config_strict(&raw_text)
+    parse_coach_config_strict_with_discovery(&raw_text, &discovery)
 }
 
 /// Checks whether the resolved backend has its required binary or credentials available.
 pub fn check_backend_readiness(coach_home: &Path, backend: &ResolvedBackend) -> BackendReadiness {
     match backend {
         ResolvedBackend::Antigravity(cfg) => {
-            if discover_agy_binary(cfg.binary_path.as_deref()).is_none() {
+            let discovered = cfg
+                .resolved_binary
+                .clone()
+                .or_else(|| discover_agy_binary(cfg.binary_path.as_deref()));
+            if discovered.is_none() {
                 let location_msg = match cfg.binary_path.as_deref() {
                     Some(p) => format!("Antigravity CLI `agy` not found at `{p}`"),
                     None => "Antigravity CLI `agy` not found on PATH or default install locations"
@@ -892,9 +901,7 @@ pub fn update_backend_in_config_toml(
         Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
     };
 
-    let base_text = existing_raw
-        .as_deref()
-        .unwrap_or(STARTER_CONFIG_TOML);
+    let base_text = existing_raw.as_deref().unwrap_or(STARTER_CONFIG_TOML);
 
     // Reject plaintext api_key or broken TOML before mutating.
     detect_plaintext_api_key(base_text).map_err(|e| anyhow!(e))?;
@@ -951,6 +958,7 @@ pub fn update_backend_in_config_toml(
 /// Builds a readable TOML rendering of the effective merged configuration
 /// (presets + user overrides + custom backends) with all secrets masked.
 pub fn render_effective_config_show(coach_home: &Path) -> Result<String> {
+    let discovery = AgyDiscoveryEnv::from_system();
     let path = config_path(coach_home);
     let raw_text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -960,9 +968,9 @@ pub fn render_effective_config_show(coach_home: &Path) -> Result<String> {
 
     // Enforce strict validation + plaintext api_key rejection before printing anything.
     let loaded = if raw_text.is_empty() {
-        resolve_parsed_config(&RawConfigFile::default(), true).map_err(|e| anyhow!(e))?
+        resolve_parsed_config(&RawConfigFile::default(), &discovery).map_err(|e| anyhow!(e))?
     } else {
-        parse_coach_config_strict(&raw_text).map_err(|e| anyhow!(e))?
+        parse_coach_config_strict_with_discovery(&raw_text, &discovery).map_err(|e| anyhow!(e))?
     };
 
     let parsed: RawConfigFile = if raw_text.is_empty() {

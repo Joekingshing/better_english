@@ -57,6 +57,12 @@ fn resolves_app_home_and_coach_home_with_strict_precedence() {
 #[tokio::test]
 async fn ensure_spawns_detached_daemon_writes_private_runtime_reuses_warm_and_exits_idle() {
     let coach_home = TempDir::new().unwrap();
+    // Keep ensure lifecycle test hermetic regardless of whether host `agy` is installed.
+    std::fs::write(
+        coach_home.path().join("config.toml"),
+        "[coach]\nbackend = \"ollama\"\n",
+    )
+    .unwrap();
 
     // Cold ensure with piped stdout/stderr: MUST return promptly without hanging on daemon stdio!
     let t0 = Instant::now();

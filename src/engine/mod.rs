@@ -58,13 +58,19 @@ impl CoachEngine {
         }
     }
 
+    pub fn is_circuit_breaker_open(&self) -> bool {
+        self.provider
+            .as_ref()
+            .is_some_and(|p| p.is_circuit_breaker_open())
+    }
+
     /// Runs Prompt Coaching for `draft`, streaming typed `coach.*` frames onto `event_tx`.
     /// Leaves clean seams for Ticket #18 (Tier-1/2/3 masking & verification) and Ticket #22 (LRU cache).
     pub async fn coach_prompt(
         &self,
         request_id: u64,
         draft: &str,
-        _bypass_cache: bool,
+        bypass_cache: bool,
         event_tx: mpsc::Sender<ServerFrame>,
         cancel: CancellationToken,
     ) {
@@ -107,6 +113,10 @@ impl CoachEngine {
             let _ = event_tx.send(error_frame(request_id, err)).await;
             return;
         };
+
+        if bypass_cache {
+            provider.reset_circuit_breaker();
+        }
 
         let started = Instant::now();
         let mask_result = mask_tier2(draft);
