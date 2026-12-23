@@ -77,6 +77,14 @@ pub fn build_prompt_coaching_user_message(masked_draft: &str) -> String {
     format!("<task>prompt_coaching</task>\n<prompt_draft>{escaped}</prompt_draft>")
 }
 
+pub fn build_prompt_coaching_user_message_with_repair_hint(
+    masked_draft: &str,
+    repair_hint: &str,
+) -> String {
+    let base = build_prompt_coaching_user_message(masked_draft);
+    format!("{base}\n<repair_hint>{repair_hint}</repair_hint>")
+}
+
 pub fn prompt_coaching_schema() -> Value {
     json!({
         "type": "object",
