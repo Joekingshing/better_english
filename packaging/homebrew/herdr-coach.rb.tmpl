@@ -1,0 +1,37 @@
+class HerdrCoach < Formula
+  desc "Bilingual English companion daemon and Herdr mods for terminal Coding Agents"
+  homepage "https://github.com/Joekingshing/better_english"
+  version "{{VERSION}}"
+
+  depends_on :macos
+  depends_on arch: :arm64
+
+  url "https://github.com/Joekingshing/better_english/releases/download/v{{VERSION}}/herdr-coach-v{{VERSION}}-aarch64-apple-darwin.tar.gz"
+  sha256 "{{SHA256_DARWIN_ARM64}}"
+
+  def install
+    bin.install "herdr-coach"
+  end
+
+  def caveats
+    <<~EOS
+      herdr-coach installs its embedded Herdr Mod Pack (`coach-composer` and `coach-lookup`)
+      and clones Herdr's `main` layout into `main-coach`.
+
+      First-time setup (after starting Herdr once):
+        herdr-coach install
+        # Or leave ~/.config/herdr-app/keys.json untouched:
+        herdr-coach install --no-keys
+
+      After `brew upgrade herdr-coach`, refresh installed mods:
+        herdr-coach sync
+
+      Verify health and Coach Backend configuration:
+        herdr-coach doctor
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/herdr-coach --version")
+  end
+end

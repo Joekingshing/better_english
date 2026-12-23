@@ -1,0 +1,191 @@
+name: Herdr Upstream Drift Check
+
+on:
+  schedule:
+    # Daily check at 06:00 UTC against upstream herdrdev/herdr-app git tags.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: herdr-drift
+  cancel-in-progress: true
+
+jobs:
+  drift-check:
+    name: Check latest herdrdev/herdr-app API & herdr-app check
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mods/package-lock.json
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Query latest herdrdev/herdr-app git tag (not GitHub Releases)
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(gh api repos/herdrdev/herdr-app/tags --jq '.[0].name')"
+          sha="$(gh api repos/herdrdev/herdr-app/tags --jq '.[0].commit.sha')"
+          if [ -z "$tag" ] || [ -z "$sha" ]; then
+            echo "Failed to resolve latest upstream tag from repos/herdrdev/herdr-app/tags" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+          pinned_tag="$(awk -F= '/^tag=/{print $2}' vendor/herdr-api/VERSION)"
+          pinned_herdr_sha="$(awk -F= '/^herdr_dts_sha256=/{print $2}' vendor/herdr-api/VERSION)"
+          pinned_gpui_sha="$(awk -F= '/^gpui_kit_dts_sha256=/{print $2}' vendor/herdr-api/VERSION)"
+
+          gh api "repos/herdrdev/herdr-app/contents/api/released/herdr.d.ts?ref=${tag}" \
+            -H "Accept: application/vnd.github.raw" > vendor/herdr-api/herdr.d.ts
+          gh api "repos/herdrdev/herdr-app/contents/api/released/gpui-kit.d.ts?ref=${tag}" \
+            -H "Accept: application/vnd.github.raw" > vendor/herdr-api/gpui-kit.d.ts
+
+          new_herdr_sha="$(shasum -a 256 vendor/herdr-api/herdr.d.ts | awk '{print $1}')"
+          new_gpui_sha="$(shasum -a 256 vendor/herdr-api/gpui-kit.d.ts | awk '{print $1}')"
+
+          dts_changed="false"
+          if [ "$new_herdr_sha" != "$pinned_herdr_sha" ] || [ "$new_gpui_sha" != "$pinned_gpui_sha" ]; then
+            dts_changed="true"
+          fi
+          echo "pinned_tag=${pinned_tag}" >> "$GITHUB_OUTPUT"
+          echo "dts_changed=${dts_changed}" >> "$GITHUB_OUTPUT"
+          echo "herdr_dts_sha=${new_herdr_sha}" >> "$GITHUB_OUTPUT"
+          echo "gpui_kit_dts_sha=${new_gpui_sha}" >> "$GITHUB_OUTPUT"
+          echo "Upstream tag=${tag} (${sha}), pinned=${pinned_tag}, dts_changed=${dts_changed}"
+
+      - name: Build mods & run tsc --noEmit against latest upstream .d.ts
+        id: tsc
+        shell: bash
+        run: |
+          set -uo pipefail
+          npm --prefix mods ci
+          npm --prefix mods run build
+          if npm --prefix mods run typecheck > "${RUNNER_TEMP}/tsc.log" 2>&1; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            cat "${RUNNER_TEMP}/tsc.log"
+          fi
+
+      - name: Build herdr-coach and run sandboxed herdr-app check on latest Herdr
+        id: check
+        shell: bash
+        run: |
+          set -uo pipefail
+          cargo build --locked
+          curl -fsSL https://releases.herdr.dev/app/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          installed_herdr="$(herdr-app --version 2>&1 || true)"
+          echo "installed_herdr=${installed_herdr}" >> "$GITHUB_OUTPUT"
+
+          export HERDR_APP_HOME="${RUNNER_TEMP}/herdr-app-drift"
+          export HERDR_COACH_HOME="${RUNNER_TEMP}/herdr-coach-drift"
+          rm -rf "$HERDR_APP_HOME" "$HERDR_COACH_HOME"
+          mkdir -p "$HERDR_APP_HOME/layouts" "$HERDR_COACH_HOME"
+          cat > "$HERDR_APP_HOME/layouts/main.json" <<'JSON'
+          {
+            "id": "root",
+            "type": "row",
+            "children": [
+              {
+                "id": "main",
+                "type": "block",
+                "background": "border",
+                "content": { "tab": "active" }
+              }
+            ]
+          }
+          JSON
+
+          if (
+            ./target/debug/herdr-coach install --no-keys &&
+            herdr-app check "$HERDR_APP_HOME/mods/coach-composer" &&
+            herdr-app check "$HERDR_APP_HOME/mods/coach-lookup"
+          ) > "${RUNNER_TEMP}/herdr-check.log" 2>&1; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            cat "${RUNNER_TEMP}/herdr-check.log"
+          fi
+
+      - name: Open or update GitHub issue on upstream drift
+        if: steps.tsc.outputs.ok != 'true' || steps.check.outputs.ok != 'true' || steps.upstream.outputs.dts_changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          PINNED_TAG: ${{ steps.upstream.outputs.pinned_tag }}
+          DTS_CHANGED: ${{ steps.upstream.outputs.dts_changed }}
+          HERDR_DTS_SHA: ${{ steps.upstream.outputs.herdr_dts_sha }}
+          GPUI_DTS_SHA: ${{ steps.upstream.outputs.gpui_kit_dts_sha }}
+          TSC_OK: ${{ steps.tsc.outputs.ok }}
+          CHECK_OK: ${{ steps.check.outputs.ok }}
+          INSTALLED_HERDR: ${{ steps.check.outputs.installed_herdr }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          title="Upstream Herdr drift detected (${UPSTREAM_TAG})"
+          tsc_tail="$(tail -n 60 "${RUNNER_TEMP}/tsc.log" 2>/dev/null || true)"
+          check_tail="$(tail -n 60 "${RUNNER_TEMP}/herdr-check.log" 2>/dev/null || true)"
+
+          body_file="${RUNNER_TEMP}/drift-issue.md"
+          cat > "$body_file" <<EOF
+          Automated daily drift check against \`herdrdev/herdr-app\` detected upstream changes or verification failures.
+
+          - **Upstream tag:** \`${UPSTREAM_TAG}\` (\`${UPSTREAM_SHA}\`)
+          - **Pinned snapshot:** \`${PINNED_TAG}\` (\`vendor/herdr-api/VERSION\`)
+          - **\`.d.ts\` snapshots changed:** \`${DTS_CHANGED}\`
+            - \`api/released/herdr.d.ts\` sha256: \`${HERDR_DTS_SHA}\`
+            - \`api/released/gpui-kit.d.ts\` sha256: \`${GPUI_DTS_SHA}\`
+          - **\`tsc --noEmit\` passed:** \`${TSC_OK}\`
+          - **\`herdr-app check\` passed (${INSTALLED_HERDR}):** \`${CHECK_OK}\`
+          - **Workflow run:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ### \`tsc --noEmit\` output
+          \`\`\`text
+          ${tsc_tail}
+          \`\`\`
+
+          ### \`herdr-app check\` output
+          \`\`\`text
+          ${check_tail}
+          \`\`\`
+
+          ### Next steps (human-reviewed snapshot update)
+          Follow [\`.agents/skills/herdr-coach-dev/SKILL.md\`](.agents/skills/herdr-coach-dev/SKILL.md) Section 4 to review upstream \`.d.ts\` changes, update \`vendor/herdr-api/\`, adapt mods if needed, and re-verify \`herdr-app check\` + live sandboxed \`herdr-app status\` / \`herdr-app shot\`.
+          EOF
+
+          existing="$(gh issue list --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file "$body_file"
+          else
+            gh issue create --title "$title" --body-file "$body_file"
+          fi
+
+      - name: Fail job if type-check or herdr-app check broke
+        if: steps.tsc.outputs.ok != 'true' || steps.check.outputs.ok != 'true'
+        shell: bash
+        run: |
+          echo "Upstream Herdr drift broke tsc --noEmit (${{ steps.tsc.outputs.ok }}) or herdr-app check (${{ steps.check.outputs.ok }})." >&2
+          exit 1

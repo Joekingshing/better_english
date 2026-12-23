@@ -104,9 +104,12 @@ impl SystemHerdrAppRunner {
             if let Some(local_app_data) =
                 std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())
             {
-                let fallback = PathBuf::from(local_app_data).join("herdr-app\\herdr-app.exe");
-                if fallback.is_file() {
-                    return Ok(fallback);
+                let base = PathBuf::from(local_app_data);
+                for rel in ["Programs\\herdr-app\\herdr-app.exe", "herdr-app\\herdr-app.exe"] {
+                    let fallback = base.join(rel);
+                    if fallback.is_file() {
+                        return Ok(fallback);
+                    }
                 }
             }
         }

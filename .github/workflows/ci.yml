@@ -1,0 +1,226 @@
+name: CI
+
+on:
+  push:
+    branches: [main, feat/herdr-coach-mvp]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build & Verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mods/package-lock.json
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # Strict embedded-mod build order (ADR-0003):
+      # 1) Bundle TypeScript mods -> 2) tsc --noEmit -> 3) Mod unit tests -> 4) Cargo build/test/clippy
+      - name: Install mod dependencies
+        run: npm --prefix mods ci
+
+      - name: Bundle TypeScript Herdr mods
+        run: npm --prefix mods run build
+
+      - name: Type-check mods against pinned Herdr .d.ts snapshots
+        run: npm --prefix mods run typecheck
+
+      - name: Run Herdr mod controller tests (Seam 3)
+        run: npm --prefix mods test
+
+      - name: Build Rust Companion Daemon (embedding fresh mods)
+        run: cargo build --locked
+
+      - name: Run Rust unit & integration tests (Seams 1 & 2)
+        run: cargo test --locked --no-fail-fast
+
+      - name: Run Clippy with -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Validate POSIX installer syntax and Homebrew formula template
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n scripts/install.sh
+          rendered="${RUNNER_TEMP}/herdr-coach.rb"
+          sed \
+            -e 's/{{VERSION}}/0.1.0/g' \
+            -e 's/{{SHA256_DARWIN_ARM64}}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/g' \
+            packaging/homebrew/herdr-coach.rb.tmpl > "$rendered"
+          ruby -c "$rendered"
+
+      - name: Sandboxed real `herdr-app check` smoke test (macOS arm64)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://releases.herdr.dev/app/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          herdr-app --version
+
+          export HERDR_APP_HOME="${RUNNER_TEMP}/herdr-app-ci"
+          export HERDR_COACH_HOME="${RUNNER_TEMP}/herdr-coach-ci"
+          rm -rf "$HERDR_APP_HOME" "$HERDR_COACH_HOME"
+          mkdir -p "$HERDR_APP_HOME/layouts" "$HERDR_COACH_HOME"
+          cat > "$HERDR_APP_HOME/layouts/main.json" <<'JSON'
+          {
+            "id": "root",
+            "type": "row",
+            "children": [
+              {
+                "id": "main",
+                "type": "block",
+                "background": "border",
+                "content": { "tab": "active" }
+              }
+            ]
+          }
+          JSON
+
+          ./target/debug/herdr-coach install --no-keys
+          herdr-app check "$HERDR_APP_HOME/mods/coach-composer"
+          herdr-app check "$HERDR_APP_HOME/mods/coach-lookup"
+          ./target/debug/herdr-coach sync
+          ./target/debug/herdr-coach uninstall --purge --yes
+          test ! -d "$HERDR_COACH_HOME"
+          test ! -d "$HERDR_APP_HOME/mods/coach-composer"
+          test ! -d "$HERDR_APP_HOME/mods/coach-lookup"
+
+      - name: Windows installer + user PATH cleanup smoke test (windows-latest)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sandbox = Join-Path $env:RUNNER_TEMP "herdr-win-path-smoke"
+          Remove-Item -Recurse -Force $sandbox -ErrorAction SilentlyContinue
+          $appHome = Join-Path $sandbox "herdr-app"
+          $coachHome = Join-Path $sandbox "herdr-coach"
+          $installDir = Join-Path $sandbox "Programs\herdr-coach"
+          $fakeBinDir = Join-Path $sandbox "fake-bin"
+          $distDir = Join-Path $sandbox "dist"
+          New-Item -ItemType Directory -Force -Path (Join-Path $appHome "layouts"), $coachHome, $fakeBinDir, $distDir | Out-Null
+
+          @'
+          {"id":"root","type":"row","children":[{"id":"main","type":"block","content":{"tab":"active"}}]}
+          '@ | Set-Content -Encoding UTF8 (Join-Path $appHome "layouts\main.json")
+
+          $fakeHerdr = Join-Path $fakeBinDir "herdr-app.cmd"
+          @"
+          @echo off
+          if "%1"=="--version" (echo herdr-app 0.1.21 & exit /b 0)
+          if "%1"=="check" (exit /b 0)
+          exit /b 1
+          "@ | Set-Content -Encoding ASCII $fakeHerdr
+
+          $assetName = "herdr-coach-v0.1.0-x86_64-pc-windows-msvc.zip"
+          $zipPath = Join-Path $distDir $assetName
+          Compress-Archive -Path ".\target\debug\herdr-coach.exe" -DestinationPath $zipPath -Force
+          $sha = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          "$sha  $assetName`n" | Set-Content -Encoding ASCII -NoNewline (Join-Path $distDir "SHA256SUMS")
+
+          # Serve release metadata + archive over loopback HTTP in a background job
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $listener.Start()
+          $port = $listener.LocalEndpoint.Port
+          $listener.Stop()
+
+          $serverJob = Start-Job -ScriptBlock {
+            param($p, $dir, $asset)
+            $http = [System.Net.HttpListener]::new()
+            $http.Prefixes.Add("http://127.0.0.1:$p/")
+            $http.Start()
+            try {
+              for ($i = 0; $i -lt 5; $i++) {
+                $ctx = $http.GetContext()
+                $path = $ctx.Request.Url.AbsolutePath
+                if ($path -eq "/releases/latest") {
+                  $json = @{
+                    tag_name = "v0.1.0"
+                    assets   = @(
+                      @{ name = $asset; browser_download_url = "http://127.0.0.1:$p/download/$asset" },
+                      @{ name = "SHA256SUMS"; browser_download_url = "http://127.0.0.1:$p/download/SHA256SUMS" }
+                    )
+                  } | ConvertTo-Json -Depth 4
+                  $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+                  $ctx.Response.ContentType = "application/json"
+                } elseif ($path -eq "/download/SHA256SUMS") {
+                  $bytes = [IO.File]::ReadAllBytes((Join-Path $dir "SHA256SUMS"))
+                  $ctx.Response.ContentType = "text/plain"
+                } elseif ($path -eq "/download/$asset") {
+                  $bytes = [IO.File]::ReadAllBytes((Join-Path $dir $asset))
+                  $ctx.Response.ContentType = "application/zip"
+                } else {
+                  $ctx.Response.StatusCode = 404
+                  $bytes = [Text.Encoding]::UTF8.GetBytes("not found")
+                }
+                $ctx.Response.ContentLength64 = $bytes.Length
+                $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+                $ctx.Response.Close()
+              }
+            } finally {
+              $http.Stop()
+            }
+          } -ArgumentList $port, $distDir, $assetName
+
+          try {
+            Start-Sleep -Milliseconds 300
+            $env:HERDR_APP_HOME = $appHome
+            $env:HERDR_COACH_HOME = $coachHome
+            $env:HERDR_APP_BIN = $fakeHerdr
+            $env:HERDR_COACH_INSTALL_DIR = $installDir
+            $env:HERDR_COACH_RELEASES_API_URL = "http://127.0.0.1:$port/releases/latest"
+
+            & .\scripts\install.ps1 -NoKeys
+
+            $userPathAfterInstall = [Environment]::GetEnvironmentVariable("Path", "User")
+            if ([string]::IsNullOrEmpty($userPathAfterInstall) -or -not $userPathAfterInstall.Contains($installDir)) {
+              throw "Expected $installDir to be added to Windows User PATH, got: $userPathAfterInstall"
+            }
+
+            $installedExe = Join-Path $installDir "herdr-coach.exe"
+            if (-not (Test-Path $installedExe)) {
+              throw "Expected installed binary at $installedExe"
+            }
+
+            # Verify uninstall removes the installed binary and cleans Windows User PATH
+            $env:HERDR_COACH_INSTALL_BIN = $installedExe
+            & .\target\debug\herdr-coach.exe uninstall --purge --yes
+            if ($LASTEXITCODE -ne 0) {
+              throw "herdr-coach.exe uninstall exited with $LASTEXITCODE"
+            }
+
+            $userPathAfterUninstall = [Environment]::GetEnvironmentVariable("Path", "User")
+            if ($userPathAfterUninstall -and $userPathAfterUninstall.Contains($installDir)) {
+              throw "Expected $installDir to be removed from Windows User PATH, still present: $userPathAfterUninstall"
+            }
+          } finally {
+            Stop-Job $serverJob -ErrorAction SilentlyContinue | Out-Null
+            Remove-Job $serverJob -Force -ErrorAction SilentlyContinue | Out-Null
+          }
