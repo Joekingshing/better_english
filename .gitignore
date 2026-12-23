@@ -1,0 +1,5 @@
+/target
+/mods/node_modules
+/mods/dist
+install.js
+.DS_Store
