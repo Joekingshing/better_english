@@ -1,3 +1,4 @@
+use crate::config::coach_config::LookupConfig;
 use crate::config::state::UiState;
 use crate::engine::diff::RewriteSegment;
 use crate::provider::ErrorClass;
@@ -25,6 +26,10 @@ pub struct DaemonStatus {
     pub badges: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_backends: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup_config: Option<LookupConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +74,10 @@ pub enum ClientFrame {
         lookup_paused: Option<bool>,
         #[serde(default)]
         expanded_height_px: Option<u32>,
+    },
+    #[serde(rename = "backend.switch")]
+    BackendSwitch {
+        backend: String,
     },
     #[serde(rename = "coach.request")]
     CoachRequest {
@@ -120,6 +129,10 @@ pub enum ServerFrame {
         badges: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        available_backends: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lookup_config: Option<LookupConfig>,
     },
     #[serde(rename = "coach.status")]
     CoachStatus {
@@ -184,6 +197,8 @@ impl ServerFrame {
             config_warning: status.config_warning.clone(),
             badges: status.badges.clone(),
             detail: status.detail.clone(),
+            available_backends: status.available_backends.clone(),
+            lookup_config: status.lookup_config.clone(),
         }
     }
 }

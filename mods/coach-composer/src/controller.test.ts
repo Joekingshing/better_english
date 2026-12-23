@@ -883,4 +883,215 @@ describe("CoachComposerController (Seam 3: HerdrHost)", () => {
 
     await controller.close();
   });
+
+  it("opens Switch Coach Backend picker from Command Palette, sends backend.switch, and dismisses cleanly on Esc", async () => {
+    const host = new FakeHerdrHost();
+    const controller = new CoachComposerController(host, DEFAULT_BINS);
+    controller.init();
+    await flushMicrotasks();
+
+    host.lastWs!.pushIncoming({
+      type: "auth.ok",
+      protocol_version: PROTOCOL_VERSION,
+      daemon_version: "0.1.0",
+      min_herdr_version: "0.1.21",
+      state: { lookup_paused: false, expanded_height_px: 216 },
+      status: {
+        health: "ready",
+        backend: "deepseek",
+        model: "deepseek-flash",
+        lookup_paused: false,
+        badges: [],
+        detail: null,
+        available_backends: [
+          "auto",
+          "antigravity",
+          "deepseek",
+          "openai",
+          "gemini",
+          "ollama",
+          "llama-server",
+          "my-gateway",
+        ],
+      },
+    });
+    await flushMicrotasks();
+
+    // Collapse to rail first so we verify switch-backend expands to show the picker
+    controller.collapse();
+    assert.equal(controller.getSnapshot().collapsed, true);
+
+    host.emitCommand("switch-backend");
+    await flushMicrotasks();
+
+    let snap = controller.getSnapshot();
+    assert.equal(snap.backendPickerOpen, true);
+    assert.equal(snap.collapsed, false);
+    assert.ok(snap.availableBackends.includes("my-gateway"));
+
+    // Pressing Esc closes the picker without blurring/sending
+    controller.handleEscape();
+    assert.equal(controller.getSnapshot().backendPickerOpen, false);
+
+    // Reopen and pick `my-gateway` -> sends `backend.switch` WS frame
+    host.emitCommand("switch-backend");
+    await flushMicrotasks();
+    assert.equal(controller.getSnapshot().backendPickerOpen, true);
+
+    controller.selectBackend("my-gateway");
+    await flushMicrotasks();
+    assert.equal(controller.getSnapshot().backendPickerOpen, false);
+
+    const lastSent = JSON.parse(host.lastWs!.sent.at(-1)!);
+    assert.deepEqual(lastSent, {
+      type: "backend.switch",
+      backend: "my-gateway",
+    });
+
+    // Daemon confirms swap via status.update
+    host.lastWs!.pushIncoming({
+      type: "status.update",
+      health: "ready",
+      backend: "my-gateway",
+      model: "gw-mini",
+      lookup_paused: false,
+      badges: [],
+      detail: null,
+    });
+    await flushMicrotasks();
+    snap = controller.getSnapshot();
+    assert.equal(snap.backend, "my-gateway");
+    assert.equal(snap.model, "gw-mini");
+
+    await controller.close();
+  });
+
+  it("sets amber warning health and emits a debounced parse-error toast on config_warning, re-arming after recovery", async () => {
+    const host = new FakeHerdrHost();
+    const controller = new CoachComposerController(host, DEFAULT_BINS);
+    await bootAuthenticated(host, controller);
+    assert.equal(host.toasts.length, 0);
+
+    // Invalid config.toml hot-reload broadcast
+    host.lastWs!.pushIncoming({
+      type: "status.update",
+      health: "warning",
+      backend: "deepseek",
+      model: "deepseek-flash",
+      lookup_paused: false,
+      config_warning: "config.toml parse error: expected '=' at line 3",
+      badges: [],
+      detail: "config.toml parse error: expected '=' at line 3",
+    });
+    await flushMicrotasks();
+
+    let snap = controller.getSnapshot();
+    assert.equal(snap.health, "warning");
+    assert.equal(
+      snap.configWarning,
+      "config.toml parse error: expected '=' at line 3",
+    );
+    assert.equal(host.toasts.length, 1);
+    assert.equal(host.toasts[0].level, "warning");
+    assert.match(host.toasts[0].body ?? "", /config\.toml parse error/);
+
+    // Duplicate identical warning does not spam toasts
+    host.lastWs!.pushIncoming({
+      type: "status.update",
+      health: "warning",
+      backend: "deepseek",
+      model: "deepseek-flash",
+      lookup_paused: false,
+      config_warning: "config.toml parse error: expected '=' at line 3",
+      badges: [],
+      detail: "config.toml parse error: expected '=' at line 3",
+    });
+    await flushMicrotasks();
+    assert.equal(host.toasts.length, 1);
+
+    // Valid edit clears config_warning
+    host.lastWs!.pushIncoming({
+      type: "status.update",
+      health: "ready",
+      backend: "ollama",
+      model: "qwen3:4b",
+      lookup_paused: false,
+      config_warning: null,
+      badges: [],
+      detail: null,
+    });
+    await flushMicrotasks();
+    snap = controller.getSnapshot();
+    assert.equal(snap.health, "ready");
+    assert.equal(snap.configWarning, null);
+
+    // Subsequent broken edit emits a fresh warning toast
+    host.lastWs!.pushIncoming({
+      type: "status.update",
+      health: "warning",
+      backend: "ollama",
+      model: "qwen3:4b",
+      lookup_paused: false,
+      config_warning: "Plaintext `api_key` is not allowed in config.toml.",
+      badges: [],
+      detail: "Plaintext `api_key` is not allowed in config.toml.",
+    });
+    await flushMicrotasks();
+    assert.equal(host.toasts.length, 2);
+    assert.match(host.toasts[1].body ?? "", /api_key/);
+
+    await controller.close();
+  });
+
+  it("persists resized height and lookup pause via state.update and hydrates from auth.ok on reconnect", async () => {
+    const host = new FakeHerdrHost();
+    const controller = new CoachComposerController(host, DEFAULT_BINS);
+    await bootAuthenticated(host, controller);
+
+    controller.onBlockResized(900, 292);
+    await flushMicrotasks();
+    assert.deepEqual(JSON.parse(host.lastWs!.sent.at(-1)!), {
+      type: "state.update",
+      expanded_height_px: 292,
+    });
+
+    controller.toggleLookupPaused();
+    await flushMicrotasks();
+    assert.deepEqual(JSON.parse(host.lastWs!.sent.at(-1)!), {
+      type: "state.update",
+      lookup_paused: true,
+    });
+
+    // Simulate reconnect hydrating persisted state from auth.ok
+    await controller.bootDaemon();
+    await flushMicrotasks();
+    host.lastWs!.pushIncoming({
+      type: "auth.ok",
+      protocol_version: PROTOCOL_VERSION,
+      daemon_version: "0.1.0",
+      min_herdr_version: "0.1.21",
+      state: { lookup_paused: true, expanded_height_px: 292 },
+      status: {
+        health: "ready",
+        backend: "deepseek",
+        model: "deepseek-flash",
+        lookup_paused: true,
+        badges: [],
+        detail: null,
+      },
+    });
+    await flushMicrotasks();
+
+    assert.equal(controller.getSnapshot().lookupPaused, true);
+    assert.equal(controller.getSnapshot().rememberedExpandedPx, 292);
+
+    controller.collapse();
+    controller.expand();
+    assert.deepEqual(host.ranCommands.at(-1), {
+      name: "layout.resize",
+      args: { id: BLOCK_ID, px: 292 },
+    });
+
+    await controller.close();
+  });
 });

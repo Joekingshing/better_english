@@ -1,5 +1,8 @@
+pub mod auth;
+pub mod config_cmd;
 pub mod ensure;
 pub mod install;
+pub mod use_cmd;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -39,6 +42,15 @@ pub enum Commands {
         #[arg(long)]
         idle_grace_ms: Option<u64>,
     },
+    /// Switch the active Coach Backend in config.toml (comment-preserving).
+    Use {
+        /// Target Coach Backend preset or custom name.
+        name: String,
+    },
+    /// Manage unsigned-v1 BYOK credentials in secrets.toml.
+    Auth(auth::AuthArgs),
+    /// Inspect or initialize Companion Daemon configuration.
+    Config(config_cmd::ConfigArgs),
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -49,5 +61,8 @@ pub fn run(cli: Cli) -> Result<()> {
             coach_home,
             idle_grace_ms,
         } => ensure::cmd_daemon(coach_home, idle_grace_ms),
+        Commands::Use { name } => use_cmd::cmd_use(name),
+        Commands::Auth(args) => auth::cmd_auth(args),
+        Commands::Config(args) => config_cmd::cmd_config(args),
     }
 }
