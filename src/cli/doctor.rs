@@ -836,11 +836,13 @@ async fn check_openai_endpoint_reachability(
     checks: &mut Vec<DoctorCheck>,
 ) {
     let models_url = format!("{}/models", cfg.base_url.trim_end_matches('/'));
-    let client = match reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
-        .user_agent(format!("herdr-coach/{DAEMON_VERSION}"))
-        .build()
-    {
+        .user_agent(format!("herdr-coach/{DAEMON_VERSION}"));
+    if crate::config::coach_config::is_loopback_base_url(&cfg.base_url) {
+        builder = builder.no_proxy();
+    }
+    let client = match builder.build() {
         Ok(c) => c,
         Err(err) => {
             checks.push(DoctorCheck::fail(

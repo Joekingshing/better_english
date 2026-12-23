@@ -1,7 +1,9 @@
 use futures_util::{SinkExt, StreamExt};
 use herdr_coach::assets::PROTOCOL_VERSION;
 use herdr_coach::ws::protocol::{ClientFrame, ServerFrame};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::Message;
@@ -10,6 +12,7 @@ fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_herdr-coach"))
 }
 
+#[cfg(unix)]
 fn sample_main_layout(extra_field: &str) -> String {
     format!(
         r#"{{
@@ -724,6 +727,7 @@ async fn slice3_daemon_daily_release_check_rate_limited_and_emits_update_badge()
     stub_handle.abort();
 }
 
+#[cfg(unix)]
 fn current_target_triple() -> &'static str {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "aarch64-apple-darwin"

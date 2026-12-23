@@ -400,9 +400,13 @@ pub fn cmd_update(force: bool) -> Result<()> {
 
 async fn download_and_verify_latest(force: bool) -> Result<(String, Option<Vec<u8>>)> {
     let url = releases_api_url();
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
-        .user_agent(format!("herdr-coach/{DAEMON_VERSION}"))
+        .user_agent(format!("herdr-coach/{DAEMON_VERSION}"));
+    if crate::config::coach_config::is_loopback_base_url(&url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder
         .build()
         .context("build HTTP client for self-update")?;
 

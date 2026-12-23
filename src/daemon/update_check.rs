@@ -98,11 +98,13 @@ pub async fn check_latest_release_if_due(
     }
 
     let url = releases_api_url();
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
-        .user_agent(format!("herdr-coach/{daemon_version}"))
-        .build()
-        .ok()?;
+        .user_agent(format!("herdr-coach/{daemon_version}"));
+    if crate::config::coach_config::is_loopback_base_url(&url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().ok()?;
 
     let resp = client
         .get(&url)
