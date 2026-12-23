@@ -8,25 +8,35 @@ import {
 } from "gpui-kit";
 import { Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
 import {
+  agents,
   checking,
+  closeOverlay,
   exec,
   focused,
   layout,
   nextCommand,
   notify,
+  openOverlay,
   panes,
   run,
+  setShared,
   settings,
+  shared,
+  terminalRows,
   updates,
   window as herdrWindow,
 } from "herdr";
 import { WebSocket } from "websocket";
 import { HOST_BIN, WSL_BIN } from "./install.js";
 import type {
+  AgentSummary,
   HerdrHost,
   HostTimer,
   HostWebSocket,
+  OverlayWindowSpec,
   PaneSummary,
+  TerminalRowsSnapshot,
+  ViewportSize,
 } from "../../shared/herdr-host";
 import { herdrTheme, type HerdrThemeColors } from "../../shared/theme";
 import { CoachComposerController, type ComposerSnapshot } from "./controller";
@@ -54,6 +64,7 @@ function createLiveHerdrHost(cx: AsyncContext): HerdrHost {
         tab: f.tab,
         pane: f.pane,
         terminal: f.terminal,
+        selection: f.selection ?? null,
       };
     },
     panes: (): PaneSummary[] =>
@@ -63,8 +74,40 @@ function createLiveHerdrHost(cx: AsyncContext): HerdrHost {
         title: p.title,
         name: p.name,
         app: p.app,
-        program: p.program ? { key: p.program.key, name: p.program.name } : null,
+        program: p.program
+          ? { key: p.program.key, name: p.program.name, agent: p.program.agent }
+          : null,
+        scroll: p.scroll ?? null,
       })),
+    agents: (): AgentSummary[] =>
+      agents().map((a) => ({
+        address: a.address,
+        pane: a.pane,
+        app: a.app,
+      })),
+    terminalRows: (
+      terminal: string,
+      from: number,
+      count: number,
+    ): TerminalRowsSnapshot | null => terminalRows(terminal, from, count),
+    openOverlay: (spec: OverlayWindowSpec): string => openOverlay(spec),
+    closeOverlay: (id: string): void => {
+      closeOverlay(id);
+    },
+    shared: (key: string): unknown => shared(key),
+    setShared: (key: string, value: unknown): void => {
+      setShared(key, value);
+    },
+    viewportSize: (): ViewportSize => {
+      if (
+        typeof window !== "undefined" &&
+        typeof window.viewport_size === "function"
+      ) {
+        return window.viewport_size();
+      }
+      return { width: 1280, height: 800 };
+    },
+    windowVisible: (): boolean => herdrWindow()?.visible ?? true,
     readClipboard: () => cx.read_from_clipboard(),
     writeClipboard: (text: string) => {
       cx.write_to_clipboard(text);
@@ -92,6 +135,18 @@ function createLiveHerdrHost(cx: AsyncContext): HerdrHost {
     },
     scheduleAfter: (ms: number, fn: () => void): HostTimer => {
       const task = cx.timer.after(ms, () => fn());
+      return {
+        cancel: () => {
+          try {
+            task.cancel();
+          } catch {
+            // Ignore already-settled task cancellation.
+          }
+        },
+      };
+    },
+    scheduleEvery: (ms: number, fn: () => void): HostTimer => {
+      const task = cx.timer.every(ms, () => fn());
       return {
         cancel: () => {
           try {
@@ -626,6 +681,12 @@ export default class CoachComposerView extends View {
         .on_size_change((sz) => {
           this.controller.onBlockResized(sz.width, sz.height);
         })
+        .on_window_mouse_up("left", (e) => {
+          this.controller.onWindowMouseUp({
+            position: e.position,
+            clickCount: e.click_count,
+          });
+        })
         .child(
           h_flex()
             .id("coach-rail-expand")
@@ -752,6 +813,12 @@ export default class CoachComposerView extends View {
       .text_color(t.foreground)
       .on_size_change((sz) => {
         this.controller.onBlockResized(sz.width, sz.height);
+      })
+      .on_window_mouse_up("left", (e) => {
+        this.controller.onWindowMouseUp({
+          position: e.position,
+          clickCount: e.click_count,
+        });
       })
       // Header bar
       .child(

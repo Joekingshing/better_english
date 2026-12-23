@@ -7,6 +7,7 @@ use crate::config::coach_config::{
 use crate::config::secrets::secrets_path;
 use crate::config::state::{PersistedState, UiState};
 use crate::config::watcher::{spawn_config_watcher, DEFAULT_RELOAD_DEBOUNCE};
+use crate::engine::lookup::LookupInput;
 use crate::engine::CoachEngine;
 use crate::provider::build_provider_for_backend;
 use crate::ws::protocol::{
@@ -520,6 +521,7 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<ServerFrame>(128);
     let mut active_coach: Option<ActiveLane> = None;
+    let mut active_lookup: Option<ActiveLane> = None;
 
     loop {
         tokio::select! {
@@ -556,6 +558,40 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
                                             .await;
                                     });
                                 }
+                                ClientFrame::LookupRequest {
+                                    request_id,
+                                    selection,
+                                    context_before,
+                                    context_after,
+                                    bypass_cache,
+                                } => {
+                                    // Latest-wins implicit cancellation on the independent lookup lane.
+                                    if let Some(prev) = active_lookup.take() {
+                                        prev.cancel.cancel();
+                                    }
+                                    let cancel = CancellationToken::new();
+                                    active_lookup = Some(ActiveLane {
+                                        request_id,
+                                        cancel: cancel.clone(),
+                                    });
+                                    let engine = hub.current_engine();
+                                    let tx = outbound_tx.clone();
+                                    tokio::spawn(async move {
+                                        engine
+                                            .lookup_selection(
+                                                LookupInput {
+                                                    request_id,
+                                                    selection: &selection,
+                                                    context_before: &context_before,
+                                                    context_after: &context_after,
+                                                    bypass_cache,
+                                                },
+                                                tx,
+                                                cancel,
+                                            )
+                                            .await;
+                                    });
+                                }
                                 ClientFrame::RequestCancel { lane, request_id } => {
                                     match lane {
                                         RequestLane::Coach => {
@@ -576,6 +612,12 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
                                             }
                                         }
                                         RequestLane::Lookup => {
+                                            if let Some(active) = active_lookup.as_ref() {
+                                                if active.request_id == request_id {
+                                                    active.cancel.cancel();
+                                                    active_lookup = None;
+                                                }
+                                            }
                                             if send_frame(
                                                 &mut sink,
                                                 &ServerFrame::RequestCancelled { lane, request_id },
@@ -604,7 +646,7 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
             }
             outgoing = outbound_rx.recv() => {
                 if let Some(frame) = outgoing {
-                    // Drop any stale frames from superseded/cancelled coach requests.
+                    // Drop any stale frames from superseded/cancelled coach or lookup requests.
                     if let Some(frame_req_id) = coach_frame_request_id(&frame) {
                         let is_active = active_coach
                             .as_ref()
@@ -621,6 +663,23 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
                                 }
                         ) {
                             active_coach = None;
+                        }
+                    } else if let Some(frame_req_id) = lookup_frame_request_id(&frame) {
+                        let is_active = active_lookup
+                            .as_ref()
+                            .is_some_and(|lane| lane.request_id == frame_req_id);
+                        if !is_active {
+                            continue;
+                        }
+                        if matches!(
+                            frame,
+                            ServerFrame::LookupDone { .. }
+                                | ServerFrame::RequestError {
+                                    lane: RequestLane::Lookup,
+                                    ..
+                                }
+                        ) {
+                            active_lookup = None;
                         }
                     }
                     if send_frame(&mut sink, &frame).await.is_err() {
@@ -650,6 +709,9 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
     if let Some(prev) = active_coach.take() {
         prev.cancel.cancel();
     }
+    if let Some(prev) = active_lookup.take() {
+        prev.cancel.cancel();
+    }
 }
 
 fn coach_frame_request_id(frame: &ServerFrame) -> Option<u64> {
@@ -661,6 +723,21 @@ fn coach_frame_request_id(frame: &ServerFrame) -> Option<u64> {
         | ServerFrame::CoachDone { request_id, .. } => Some(*request_id),
         ServerFrame::RequestError {
             lane: RequestLane::Coach,
+            request_id,
+            ..
+        } => Some(*request_id),
+        _ => None,
+    }
+}
+
+fn lookup_frame_request_id(frame: &ServerFrame) -> Option<u64> {
+    match frame {
+        ServerFrame::LookupMeta { request_id, .. }
+        | ServerFrame::LookupTextDelta { request_id, .. }
+        | ServerFrame::LookupGloss { request_id, .. }
+        | ServerFrame::LookupDone { request_id, .. } => Some(*request_id),
+        ServerFrame::RequestError {
+            lane: RequestLane::Lookup,
             request_id,
             ..
         } => Some(*request_id),

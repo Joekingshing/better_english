@@ -19,11 +19,64 @@ export interface InstallBins {
   wslBin: string | null;
 }
 
+export interface TerminalCell {
+  row: number;
+  col: number;
+}
+
+export interface TerminalSelection {
+  start: TerminalCell;
+  end: TerminalCell;
+}
+
+export interface PaneScroll {
+  total: number;
+  offset: number;
+  len: number;
+  from_bottom: number;
+}
+
+export interface TerminalRow {
+  cells: { text: string; wide: boolean }[];
+  wrapped: boolean;
+}
+
+export interface TerminalRowsSnapshot {
+  total: number;
+  rows: TerminalRow[];
+}
+
+export interface AgentSummary {
+  address: string;
+  pane: string;
+  app: string | null;
+}
+
+export interface OverlayWindowSpec {
+  mod: string;
+  kind: "window";
+  frame: "none";
+  width: number;
+  height?: number;
+  at: { x: number; y: number };
+}
+
+export interface ViewportSize {
+  width: number;
+  height: number;
+}
+
+export interface WindowMouseUpEvent {
+  position: { x: number; y: number };
+  clickCount?: number;
+}
+
 export interface FocusedPaneInfo {
   space: string;
   tab: string;
   pane: string | null;
   terminal: string | null;
+  selection?: TerminalSelection | null;
 }
 
 export interface PaneSummary {
@@ -32,7 +85,8 @@ export interface PaneSummary {
   title: string;
   name: string | null;
   app: string | null;
-  program?: { key?: string; name?: string } | null;
+  program?: { key?: string; name?: string; agent?: boolean } | null;
+  scroll?: PaneScroll | null;
 }
 
 export interface ToastNotification {
@@ -69,6 +123,21 @@ export interface HerdrHost {
   spawn(task: () => Promise<void>): void;
   scheduleAfter(ms: number, fn: () => void): HostTimer;
   notifyRender(): void;
+
+  // Selection Lookup host capabilities (optional for backwards compatibility with minimal test doubles).
+  agents?(): AgentSummary[];
+  terminalRows?(
+    terminal: string,
+    from: number,
+    count: number,
+  ): TerminalRowsSnapshot | null;
+  openOverlay?(spec: OverlayWindowSpec): string;
+  closeOverlay?(id: string): void;
+  shared?(key: string): unknown;
+  setShared?(key: string, value: unknown): void;
+  viewportSize?(): ViewportSize;
+  windowVisible?(): boolean;
+  scheduleEvery?(ms: number, fn: () => void): HostTimer;
 }
 
 export function resolveEnsureBinary(

@@ -54,6 +54,27 @@ pub struct CoachChip {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LookupKind {
+    Word,
+    Phrase,
+    Sentence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LookupTextField {
+    Meaning,
+    Note,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupGloss {
+    pub en: String,
+    pub zh: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimingMs {
     pub ttft: u64,
     pub total: u64,
@@ -83,6 +104,17 @@ pub enum ClientFrame {
     CoachRequest {
         request_id: u64,
         draft: String,
+        #[serde(default)]
+        bypass_cache: bool,
+    },
+    #[serde(rename = "lookup.request")]
+    LookupRequest {
+        request_id: u64,
+        selection: String,
+        #[serde(default)]
+        context_before: String,
+        #[serde(default)]
+        context_after: String,
         #[serde(default)]
         bypass_cache: bool,
     },
@@ -165,6 +197,39 @@ pub enum ServerFrame {
         chips: Vec<CoachChip>,
         notes: Vec<String>,
         token_warnings: Vec<String>,
+        cached: bool,
+        timing_ms: TimingMs,
+    },
+    #[serde(rename = "lookup.meta")]
+    LookupMeta {
+        request_id: u64,
+        kind: LookupKind,
+        headword: String,
+        ipa: String,
+        pos: String,
+    },
+    #[serde(rename = "lookup.text_delta")]
+    LookupTextDelta {
+        request_id: u64,
+        field: LookupTextField,
+        delta: String,
+    },
+    #[serde(rename = "lookup.gloss")]
+    LookupGloss {
+        request_id: u64,
+        en: String,
+        zh: String,
+    },
+    #[serde(rename = "lookup.done")]
+    LookupDone {
+        request_id: u64,
+        kind: LookupKind,
+        headword: String,
+        ipa: String,
+        pos: String,
+        meaning: String,
+        note: String,
+        glosses: Vec<LookupGloss>,
         cached: bool,
         timing_ms: TimingMs,
     },

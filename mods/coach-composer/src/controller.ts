@@ -5,6 +5,7 @@ import {
   type HostWebSocket,
   type InstallBins,
   type PaneSummary,
+  type WindowMouseUpEvent,
 } from "../../shared/herdr-host";
 import {
   BLOCK_ID,
@@ -31,6 +32,7 @@ import {
   type ServerFrame,
   type TimingMs,
 } from "../../shared/protocol";
+import { SelectionLookupController } from "./lookup-controller";
 import { applyTrailingSpaceGuard } from "./protection";
 
 export interface ComposerCallbacks {
@@ -157,6 +159,7 @@ export class CoachComposerController {
   private readonly host: HerdrHost;
   private readonly bins: InstallBins;
   private readonly callbacks: ComposerCallbacks;
+  private readonly lookup: SelectionLookupController;
 
   private ws: HostWebSocket | null = null;
   private wsAuthed = false;
@@ -219,6 +222,14 @@ export class CoachComposerController {
     this.host = host;
     this.bins = bins;
     this.callbacks = callbacks;
+    this.lookup = new SelectionLookupController(host, {
+      isAuthed: () => this.wsAuthed,
+      isLookupPaused: () => this.lookupPaused,
+      isInputFocused: () => this.inputFocused,
+      getComposerBlockHeight: () => this.currentBlockPx(),
+      nextRequestId: () => this.nextReqId++,
+      sendFrame: (frame) => this.sendFrame(frame),
+    });
   }
 
   init(): void {
@@ -232,6 +243,7 @@ export class CoachComposerController {
 
   async close(): Promise<void> {
     this.closing = true;
+    this.lookup.dispose();
     this.cancelTimers();
     const socket = this.ws;
     this.ws = null;
@@ -424,11 +436,16 @@ export class CoachComposerController {
 
   toggleLookupPaused(): void {
     this.lookupPaused = !this.lookupPaused;
+    this.lookup.onPausedChanged(this.lookupPaused);
     this.sendFrame({
       type: "state.update",
       lookup_paused: this.lookupPaused,
     });
     this.host.notifyRender();
+  }
+
+  onWindowMouseUp(event: WindowMouseUpEvent): void {
+    this.lookup.onWindowMouseUp(event);
   }
 
   /**
@@ -1025,9 +1042,11 @@ export class CoachComposerController {
         this.coachWarnings = [...frame.token_warnings];
         this.coachTiming = frame.timing_ms;
         this.coachCached = frame.cached;
+        this.lookup.onManualCoachSucceeded();
         this.host.notifyRender();
         break;
       case "request.cancelled":
+        if (this.lookup.handleServerFrame(frame)) return;
         if (
           frame.lane === "coach" &&
           frame.request_id === this.activeCoachReqId
@@ -1038,6 +1057,7 @@ export class CoachComposerController {
         }
         break;
       case "request.error":
+        if (this.lookup.handleServerFrame(frame)) return;
         if (
           frame.lane === "coach" &&
           frame.request_id === this.activeCoachReqId
@@ -1051,6 +1071,7 @@ export class CoachComposerController {
         }
         break;
       default:
+        this.lookup.handleServerFrame(frame);
         break;
     }
   }
@@ -1060,6 +1081,7 @@ export class CoachComposerController {
     backend: string;
     model: string;
     lookup_paused: boolean;
+    lookup_suppressed_until_ms?: number | null;
     config_warning?: string | null;
     badges?: string[];
     detail?: string | null;
@@ -1081,6 +1103,7 @@ export class CoachComposerController {
     if (status.lookup_config) {
       this.lookupConfig = { ...status.lookup_config };
     }
+    this.lookup.applyDaemonStatus(status);
 
     const nextWarning = status.config_warning?.trim() || null;
     this.configWarning = nextWarning;
