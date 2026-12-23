@@ -1,0 +1,25 @@
+{
+  "place": "none",
+  "title": "Prompt Coach",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Toggle Prompt Coach",
+      "command": "coach-composer.toggle",
+      "group": "Prompt Coach",
+      "words": "english coach composer prompt toggle rail"
+    },
+    {
+      "title": "Pause / Resume Selection Lookup",
+      "command": "coach-composer.toggle-lookup",
+      "group": "Prompt Coach",
+      "words": "english selection lookup pause resume"
+    },
+    {
+      "title": "Switch Coach Backend",
+      "command": "coach-composer.switch-backend",
+      "group": "Prompt Coach",
+      "words": "english coach backend provider switch"
+    }
+  ]
+}
