@@ -1,4 +1,6 @@
 use crate::config::state::UiState;
+use crate::engine::diff::RewriteSegment;
+use crate::provider::ErrorClass;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +27,33 @@ pub struct DaemonStatus {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestLane {
+    Coach,
+    Lookup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoachStatus {
+    Natural,
+    Rewrite,
+    Passthrough,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoachChip {
+    pub zh: String,
+    pub en: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimingMs {
+    pub ttft: u64,
+    pub total: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClientFrame {
@@ -40,6 +69,18 @@ pub enum ClientFrame {
         lookup_paused: Option<bool>,
         #[serde(default)]
         expanded_height_px: Option<u32>,
+    },
+    #[serde(rename = "coach.request")]
+    CoachRequest {
+        request_id: u64,
+        draft: String,
+        #[serde(default)]
+        bypass_cache: bool,
+    },
+    #[serde(rename = "request.cancel")]
+    RequestCancel {
+        lane: RequestLane,
+        request_id: u64,
     },
 }
 
@@ -79,6 +120,56 @@ pub enum ServerFrame {
         badges: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+    },
+    #[serde(rename = "coach.status")]
+    CoachStatus {
+        request_id: u64,
+        status: CoachStatus,
+    },
+    #[serde(rename = "coach.rewrite_delta")]
+    CoachRewriteDelta {
+        request_id: u64,
+        delta: String,
+    },
+    #[serde(rename = "coach.chip")]
+    CoachChip {
+        request_id: u64,
+        zh: String,
+        en: String,
+    },
+    #[serde(rename = "coach.note")]
+    CoachNote {
+        request_id: u64,
+        text: String,
+    },
+    #[serde(rename = "coach.done")]
+    CoachDone {
+        request_id: u64,
+        status: CoachStatus,
+        preview_rewrite: String,
+        final_rewrite: String,
+        rewrite_segments: Vec<RewriteSegment>,
+        chips: Vec<CoachChip>,
+        notes: Vec<String>,
+        token_warnings: Vec<String>,
+        cached: bool,
+        timing_ms: TimingMs,
+    },
+    #[serde(rename = "request.cancelled")]
+    RequestCancelled {
+        lane: RequestLane,
+        request_id: u64,
+    },
+    #[serde(rename = "request.error")]
+    RequestError {
+        lane: RequestLane,
+        request_id: u64,
+        error_class: ErrorClass,
+        message: String,
+        hint: String,
+        retryable: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cooldown_ms: Option<u64>,
     },
 }
 

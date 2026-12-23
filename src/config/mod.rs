@@ -1,3 +1,4 @@
+pub mod coach_config;
 pub mod state;
 
 use anyhow::{anyhow, Result};

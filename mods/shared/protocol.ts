@@ -5,10 +5,22 @@ export const RAIL_PX = 34;
 export const DEFAULT_EXPANDED_PX = 216;
 export const MIN_EXPANDED_PX = 120;
 
+export const DOUBLE_ENTER_MS = 600;
+export const FOCUS_HANDOFF_MS = 35;
+export const PASTE_GAP_MS = 200;
+export const CLIPBOARD_RESTORE_MS = 120;
+
 export const SHARED_LOOKUP_STATE = "herdr_coach.lookup.state";
 export const SHARED_LOOKUP_DISMISS = "herdr_coach.lookup.dismiss";
 
 export type DaemonHealth = "ready" | "warming" | "warning" | "error";
+export type RequestLane = "coach" | "lookup";
+export type CoachStatus = "natural" | "rewrite" | "passthrough";
+export type ErrorClass =
+  | "setup_required"
+  | "auth_failed"
+  | "quota_or_rate_limited"
+  | "transient_or_process_error";
 
 export interface UiState {
   lookup_paused: boolean;
@@ -32,6 +44,21 @@ export interface EnsureOutput {
   protocol_version: number;
 }
 
+export interface CoachChip {
+  zh: string;
+  en: string;
+}
+
+export interface RewriteSegment {
+  text: string;
+  changed: boolean;
+}
+
+export interface TimingMs {
+  ttft: number;
+  total: number;
+}
+
 export type ClientFrame =
   | {
       type: "auth";
@@ -43,6 +70,17 @@ export type ClientFrame =
       type: "state.update";
       lookup_paused?: boolean;
       expanded_height_px?: number;
+    }
+  | {
+      type: "coach.request";
+      request_id: number;
+      draft: string;
+      bypass_cache?: boolean;
+    }
+  | {
+      type: "request.cancel";
+      lane: RequestLane;
+      request_id: number;
     };
 
 export type ServerFrame =
@@ -69,6 +107,55 @@ export type ServerFrame =
       config_warning?: string | null;
       badges: string[];
       detail?: string | null;
+    }
+  | {
+      type: "coach.status";
+      request_id: number;
+      status: CoachStatus;
+    }
+  | {
+      type: "coach.rewrite_delta";
+      request_id: number;
+      delta: string;
+    }
+  | {
+      type: "coach.chip";
+      request_id: number;
+      zh: string;
+      en: string;
+    }
+  | {
+      type: "coach.note";
+      request_id: number;
+      text: string;
+    }
+  | {
+      type: "coach.done";
+      request_id: number;
+      status: CoachStatus;
+      preview_rewrite: string;
+      final_rewrite: string;
+      rewrite_segments: RewriteSegment[];
+      chips: CoachChip[];
+      notes: string[];
+      token_warnings: string[];
+      cached: boolean;
+      timing_ms: TimingMs;
+    }
+  | {
+      type: "request.cancelled";
+      lane: RequestLane;
+      request_id: number;
+    }
+  | {
+      type: "request.error";
+      lane: RequestLane;
+      request_id: number;
+      error_class: ErrorClass;
+      message: string;
+      hint: string;
+      retryable: boolean;
+      cooldown_ms?: number;
     };
 
 export interface LookupSharedState {
