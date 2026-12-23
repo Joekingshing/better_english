@@ -252,6 +252,7 @@ export interface LookupSharedState {
   requestId: number;
   selection: string;
   phase: "idle" | "loading" | "streaming" | "done" | "error";
+  warming?: boolean;
   kind: LookupKind | null;
   headword: string;
   ipa: string;

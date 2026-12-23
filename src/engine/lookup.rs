@@ -1,5 +1,9 @@
+use crate::engine::cache::LookupCacheKey;
 use crate::engine::parser::FinalParseError;
-use crate::engine::prompt::{escape_xml_delimiters, SYSTEM_PROMPT_V1};
+use crate::engine::prompt::{escape_xml_delimiters, PROMPT_VERSION, SYSTEM_PROMPT_V1};
+use crate::engine::resilience::{
+    should_auto_retry_provider_error, sleep_backoff_cancellable, RetryBudget,
+};
 use crate::engine::CoachEngine;
 use crate::provider::{CoachTask, CompletionRequest, ProviderError};
 use crate::ws::protocol::{
@@ -852,7 +856,7 @@ impl CoachEngine {
         let selection = input.selection;
         let context_before = input.context_before;
         let context_after = input.context_after;
-        let _bypass_cache = input.bypass_cache;
+        let bypass_cache = input.bypass_cache;
         let Some(provider) = self.provider.as_ref() else {
             let err = self.unconfigured_error.clone().unwrap_or_else(|| {
                 ProviderError::setup_required(
@@ -863,6 +867,10 @@ impl CoachEngine {
             let _ = event_tx.send(lookup_error_frame(request_id, err)).await;
             return;
         };
+
+        if bypass_cache {
+            provider.reset_circuit_breaker();
+        }
 
         let trimmed = selection.trim();
         if trimmed.is_empty() {
@@ -875,6 +883,49 @@ impl CoachEngine {
             return;
         }
 
+        let started = Instant::now();
+        let cache_key = LookupCacheKey::new(
+            provider.backend_name(),
+            provider.model_name(),
+            PROMPT_VERSION,
+            trimmed,
+            context_before,
+            context_after,
+        );
+
+        if !bypass_cache {
+            if let Some(cached_parsed) = self.caches.get_lookup(&cache_key) {
+                let elapsed = started.elapsed().as_millis() as u64;
+                let _ = event_tx
+                    .send(ServerFrame::LookupMeta {
+                        request_id,
+                        kind: cached_parsed.kind,
+                        headword: cached_parsed.headword.clone(),
+                        ipa: cached_parsed.ipa.clone(),
+                        pos: cached_parsed.pos.clone(),
+                    })
+                    .await;
+                let _ = event_tx
+                    .send(ServerFrame::LookupDone {
+                        request_id,
+                        kind: cached_parsed.kind,
+                        headword: cached_parsed.headword,
+                        ipa: cached_parsed.ipa,
+                        pos: cached_parsed.pos,
+                        meaning: cached_parsed.meaning,
+                        note: cached_parsed.note,
+                        glosses: cached_parsed.glosses,
+                        cached: true,
+                        timing_ms: TimingMs {
+                            ttft: elapsed,
+                            total: elapsed,
+                        },
+                    })
+                    .await;
+                return;
+            }
+        }
+
         let identifier_split = split_identifier(trimmed);
         let allow_ipa = identifier_split.is_none() && is_pure_single_english_word(trimmed);
         let user_prompt = build_selection_lookup_user_message(
@@ -884,18 +935,10 @@ impl CoachEngine {
             identifier_split.as_deref(),
         );
         let max_tokens = estimate_selection_lookup_max_tokens(trimmed);
-
-        let started = Instant::now();
-        let max_attempts: usize = if provider.supports_blank_json_retry() {
-            2
-        } else {
-            1
-        };
-
-        let mut last_error: Option<ProviderError> = None;
+        let mut retry_budget = RetryBudget::new(provider.timeouts().total_ms);
         let mut emitted_any_stream_frame = false;
 
-        for attempt in 0..max_attempts {
+        let last_error: Option<ProviderError> = loop {
             if cancel.is_cancelled() {
                 return;
             }
@@ -908,6 +951,7 @@ impl CoachEngine {
                 max_tokens,
                 json_schema_name: "selection_lookup_v1",
                 json_schema: selection_lookup_schema(),
+                total_deadline: Some(retry_budget.total_deadline()),
             };
 
             let (chunk_tx, mut chunk_rx) = mpsc::channel::<String>(64);
@@ -922,14 +966,18 @@ impl CoachEngine {
             let mut parser = IncrementalLookupParser::new(allow_ipa);
             let suppress_stream_events = emitted_any_stream_frame;
             let mut ttft_ms: Option<u64> = None;
+            let mut attempt_saw_first_token = false;
 
             while let Some(chunk) = chunk_rx.recv().await {
                 if cancel.is_cancelled() {
                     provider_task.abort();
                     return;
                 }
-                if ttft_ms.is_none() && !chunk.trim().is_empty() {
-                    ttft_ms = Some(started.elapsed().as_millis() as u64);
+                if !chunk.trim().is_empty() {
+                    attempt_saw_first_token = true;
+                    if ttft_ms.is_none() {
+                        ttft_ms = Some(started.elapsed().as_millis() as u64);
+                    }
                 }
                 let events = parser.push_chunk(&chunk);
                 if suppress_stream_events {
@@ -991,12 +1039,23 @@ impl CoachEngine {
                 if err.cancelled {
                     return;
                 }
-                last_error = Some(err);
-                break;
+                if retry_budget.can_retry()
+                    && should_auto_retry_provider_error(&err, attempt_saw_first_token)
+                {
+                    if let Some(backoff) = retry_budget.next_transient_backoff() {
+                        retry_budget.consume_retry();
+                        if !sleep_backoff_cancellable(backoff, &cancel).await {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+                break Some(err);
             }
 
             match parser.finish() {
                 Ok(parsed) => {
+                    self.caches.put_lookup(cache_key.clone(), parsed.clone());
                     let total_ms = started.elapsed().as_millis() as u64;
                     let ttft = ttft_ms.unwrap_or(total_ms);
                     let _ = event_tx
@@ -1019,29 +1078,27 @@ impl CoachEngine {
                     return;
                 }
                 Err(FinalParseError::BlankWhitespace) => {
-                    if attempt + 1 < max_attempts {
+                    if provider.supports_blank_json_retry() && retry_budget.consume_retry() {
                         continue;
                     }
-                    last_error = Some(ProviderError::transient(
+                    break Some(ProviderError::transient(
                         "Coach Backend returned blank whitespace instead of JSON",
                         "Retry selection.",
                         true,
                     ));
-                    break;
                 }
                 Err(FinalParseError::MalformedJson(detail)) => {
-                    if attempt + 1 < max_attempts {
+                    if provider.supports_blank_json_retry() && retry_budget.consume_retry() {
                         continue;
                     }
-                    last_error = Some(ProviderError::transient(
+                    break Some(ProviderError::transient(
                         format!("Coach Backend returned invalid JSON: {detail}"),
                         "Retry selection.",
                         true,
                     ));
-                    break;
                 }
             }
-        }
+        };
 
         if !cancel.is_cancelled() {
             if let Some(err) = last_error {

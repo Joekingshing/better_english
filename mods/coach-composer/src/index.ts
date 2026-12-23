@@ -415,6 +415,27 @@ export default class CoachComposerView extends View {
                     .on_click(() => this.controller.requestCoaching(true))
                     .child("Retry"),
                 )
+                .when(
+                  snap.coachErrorClass === "quota_or_rate_limited" ||
+                    snap.coachErrorClass === "setup_required",
+                  (inner) =>
+                    inner.child(
+                      div()
+                        .id("coach-switch-err")
+                        .px(8)
+                        .py(3)
+                        .rounded(5)
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.raised)
+                        .text_size(11)
+                        .text_color(t.foreground)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(t.hover))
+                        .on_click(() => this.controller.openBackendPicker())
+                        .child("Switch Backend"),
+                    ),
+                )
                 .child(
                   div()
                     .text_size(11)
@@ -497,7 +518,7 @@ export default class CoachComposerView extends View {
                     .text_color(t.dim)
                     .child(
                       snap.coachCached
-                        ? "cached"
+                        ? `cached · ${snap.coachTiming!.total}ms`
                         : `TTFT ${snap.coachTiming!.ttft}ms · ${snap.coachTiming!.total}ms`,
                     ),
                 ),

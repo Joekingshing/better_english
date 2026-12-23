@@ -2,7 +2,7 @@ pub mod circuit_breaker;
 pub mod discovery;
 pub mod protocol;
 
-use crate::config::coach_config::{AntigravityAcpConfig, AntigravityAuthMode};
+use crate::config::coach_config::{AntigravityAcpConfig, AntigravityAuthMode, TimeoutConfig};
 use crate::config::secrets::resolve_backend_secret;
 use crate::engine::prompt::SYSTEM_PROMPT_V1;
 use crate::provider::acp::circuit_breaker::CircuitBreaker;
@@ -409,14 +409,43 @@ impl AntigravityAcpAdapter {
             }
         }
 
-        // Serialize cold spawn / restart.
+        // Serialize cold spawn / restart, strictly bounded by `deadline` so early
+        // requests awaiting background warm-up respect `ttft_ms` without killing warm-up.
+        let lock_wait = deadline.saturating_duration_since(Instant::now());
+        if lock_wait.is_zero() {
+            return Err(AttemptError::Fatal(ProviderError::transient(
+                "Timed out waiting for Antigravity ACP warm-up (TTFT exceeded)",
+                "Wait a moment and retry, or use Send Raw.",
+                true,
+            )));
+        }
         let _guard = match cancel {
             Some(tok) => tokio::select! {
                 biased;
                 _ = tok.cancelled() => return Err(AttemptError::Fatal(ProviderError::cancelled())),
-                g = self.inner.startup_lock.lock() => g,
+                res = tokio::time::timeout(lock_wait, self.inner.startup_lock.lock()) => {
+                    match res {
+                        Ok(g) => g,
+                        Err(_) => {
+                            return Err(AttemptError::Fatal(ProviderError::transient(
+                                "Timed out waiting for Antigravity ACP warm-up (TTFT exceeded)",
+                                "Wait a moment and retry, or use Send Raw.",
+                                true,
+                            )));
+                        }
+                    }
+                }
             },
-            None => self.inner.startup_lock.lock().await,
+            None => match tokio::time::timeout(lock_wait, self.inner.startup_lock.lock()).await {
+                Ok(g) => g,
+                Err(_) => {
+                    return Err(AttemptError::Fatal(ProviderError::transient(
+                        "Timed out waiting for Antigravity ACP warm-up",
+                        "Wait a moment and retry, or use Send Raw.",
+                        true,
+                    )));
+                }
+            },
         };
 
         // Re-check after acquiring startup lock.
@@ -655,8 +684,15 @@ impl AntigravityAcpAdapter {
         cancel: &CancellationToken,
         total_deadline: Instant,
     ) -> Result<(), AttemptError> {
-        let proc = self.ensure_ready(total_deadline, Some(cancel)).await?;
-        let sid = self.acquire_session(&proc, total_deadline, cancel).await?;
+        let attempt_started = Instant::now();
+        let ttft_budget = Duration::from_millis(self.inner.config.timeouts.ttft_ms);
+        let chunk_idle_budget = Duration::from_millis(self.inner.config.timeouts.chunk_idle_ms);
+        let first_token_deadline = (attempt_started + ttft_budget).min(total_deadline);
+
+        let proc = self.ensure_ready(first_token_deadline, Some(cancel)).await?;
+        let sid = self
+            .acquire_session(&proc, first_token_deadline, cancel)
+            .await?;
 
         let mut session_rx = proc.register_session(&sid);
         let prompt_call = proc.start_rpc(|id| build_session_prompt_request(id, &sid, &req.user_prompt));
@@ -703,12 +739,11 @@ impl AntigravityAcpAdapter {
             completed: false,
         };
 
-        let ttft_budget = Duration::from_millis(self.inner.config.timeouts.ttft_ms);
-        let chunk_idle_budget = Duration::from_millis(self.inner.config.timeouts.chunk_idle_ms);
         let mut saw_first_chunk = false;
 
         loop {
-            let remaining_total = total_deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let remaining_total = total_deadline.saturating_duration_since(now);
             if remaining_total.is_zero() {
                 return Err(AttemptError::Fatal(ProviderError::transient(
                     "Antigravity ACP exceeded total timeout",
@@ -720,7 +755,15 @@ impl AntigravityAcpAdapter {
             let step_timeout = if saw_first_chunk {
                 chunk_idle_budget.min(remaining_total)
             } else {
-                ttft_budget.min(remaining_total)
+                let remaining_ttft = first_token_deadline.saturating_duration_since(now);
+                if remaining_ttft.is_zero() {
+                    return Err(AttemptError::Fatal(ProviderError::transient(
+                        "Antigravity ACP timed out waiting for first token",
+                        "Retry or use Send Raw.",
+                        true,
+                    )));
+                }
+                remaining_ttft.min(remaining_total)
             };
 
             tokio::select! {
@@ -857,6 +900,10 @@ impl CoachProvider for AntigravityAcpAdapter {
         &self.inner.config.model
     }
 
+    fn timeouts(&self) -> TimeoutConfig {
+        self.inner.config.timeouts.clone()
+    }
+
     fn reset_circuit_breaker(&self) {
         self.reset_circuit_breaker_now();
     }
@@ -889,7 +936,9 @@ impl CoachProvider for AntigravityAcpAdapter {
         cancel: CancellationToken,
     ) -> Result<(), ProviderError> {
         let started = Instant::now();
-        let total_deadline = started + Duration::from_millis(self.inner.config.timeouts.total_ms);
+        let total_deadline = req
+            .total_deadline
+            .unwrap_or_else(|| started + Duration::from_millis(self.inner.config.timeouts.total_ms));
         let mut crash_retried = false;
 
         loop {

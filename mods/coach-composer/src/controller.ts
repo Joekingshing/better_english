@@ -155,6 +155,13 @@ function formatTargetLabel(pane: PaneSummary | undefined, terminal: string): str
   return label.length > 28 ? `${label.slice(0, 27)}…` : label;
 }
 
+function formatOneLineFix(message: string, hint: string): string {
+  const cleanHint = hint.trim();
+  const cleanMsg = message.trim();
+  const chosen = cleanHint || cleanMsg;
+  return chosen.split(/\r?\n/)[0]?.trim() || chosen;
+}
+
 export class CoachComposerController {
   private readonly host: HerdrHost;
   private readonly bins: InstallBins;
@@ -224,6 +231,7 @@ export class CoachComposerController {
     this.callbacks = callbacks;
     this.lookup = new SelectionLookupController(host, {
       isAuthed: () => this.wsAuthed,
+      isWarming: () => this.health === "warming",
       isLookupPaused: () => this.lookupPaused,
       isInputFocused: () => this.inputFocused,
       getComposerBlockHeight: () => this.currentBlockPx(),
@@ -608,6 +616,11 @@ export class CoachComposerController {
   async bootDaemon(): Promise<void> {
     if (this.closing) return;
 
+    if (this.selfHealTimer) {
+      this.selfHealTimer.cancel();
+      this.selfHealTimer = null;
+    }
+
     const gen = ++this.bootGeneration;
     this.authRejected = false;
     this.health = "warming";
@@ -934,6 +947,15 @@ export class CoachComposerController {
         return;
       }
 
+      if (this.coachPhase === "loading" || this.coachPhase === "streaming") {
+        this.activeCoachReqId = 0;
+        this.coachPhase = "error";
+        this.coachError = "Companion Daemon connection dropped.";
+        this.coachErrorHint = "Reconnecting — click Retry or press Send Raw.";
+        this.coachErrorClass = "transient_or_process_error";
+      }
+      this.lookup.onConnectionDropped();
+
       if (wasAuthed && !this.selfHealAttempted) {
         this.selfHealAttempted = true;
         this.health = "warming";
@@ -1042,6 +1064,10 @@ export class CoachComposerController {
         this.coachWarnings = [...frame.token_warnings];
         this.coachTiming = frame.timing_ms;
         this.coachCached = frame.cached;
+        if (!frame.cached && !this.configWarning && this.health !== "ready") {
+          this.health = "ready";
+          this.detail = null;
+        }
         this.lookup.onManualCoachSucceeded();
         this.host.notifyRender();
         break;
@@ -1057,7 +1083,21 @@ export class CoachComposerController {
         }
         break;
       case "request.error":
-        if (this.lookup.handleServerFrame(frame)) return;
+        if (frame.lane === "lookup") {
+          const isActiveLookup = this.lookup.isActiveRequest(frame.request_id);
+          if (isActiveLookup) {
+            this.applyErrorClassToRail(
+              frame.error_class,
+              frame.message,
+              frame.hint,
+            );
+          }
+          this.lookup.handleServerFrame(frame);
+          if (isActiveLookup) {
+            this.host.notifyRender();
+          }
+          return;
+        }
         if (
           frame.lane === "coach" &&
           frame.request_id === this.activeCoachReqId
@@ -1067,11 +1107,57 @@ export class CoachComposerController {
           this.coachError = frame.message;
           this.coachErrorHint = frame.hint || null;
           this.coachErrorClass = frame.error_class;
+          this.applyErrorClassToRail(
+            frame.error_class,
+            frame.message,
+            frame.hint,
+          );
+          if (frame.error_class === "quota_or_rate_limited") {
+            this.lookup.applyQuotaCooldown(frame.cooldown_ms);
+          }
           this.host.notifyRender();
         }
         break;
       default:
+        if (
+          frame.type === "lookup.done" &&
+          this.lookup.isActiveRequest(frame.request_id) &&
+          !frame.cached &&
+          !this.configWarning &&
+          this.health !== "ready"
+        ) {
+          this.health = "ready";
+          this.detail = null;
+          this.host.notifyRender();
+        }
         this.lookup.handleServerFrame(frame);
+        break;
+    }
+  }
+
+  private applyErrorClassToRail(
+    errorClass: ErrorClass,
+    message: string,
+    hint: string,
+  ): void {
+    // Never overwrite an active Amber config.toml parse warning.
+    if (this.configWarning) return;
+    switch (errorClass) {
+      case "setup_required":
+      case "auth_failed":
+        this.health = "error";
+        this.detail = formatOneLineFix(message, hint);
+        break;
+      case "quota_or_rate_limited":
+        this.health = "warning";
+        this.detail = formatOneLineFix(message, hint);
+        break;
+      case "transient_or_process_error":
+        if (message.toLowerCase().includes("circuit breaker")) {
+          this.health = "error";
+          this.detail = formatOneLineFix(message, hint);
+        }
+        // Ordinary transient errors keep the rail dot Green.
         break;
     }
   }

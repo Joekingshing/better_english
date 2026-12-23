@@ -35,6 +35,7 @@ import {
 
 export interface LookupBridge {
   isAuthed(): boolean;
+  isWarming(): boolean;
   isLookupPaused(): boolean;
   isInputFocused(): boolean;
   getComposerBlockHeight(): number;
@@ -82,10 +83,15 @@ export class SelectionLookupController {
   private failureToastShown = false;
   private quotaCooldownUntilMs = 0;
   private lastBackendKey = "";
+  private lastHealth: DaemonHealth = "warming";
 
   constructor(host: HerdrHost, bridge: LookupBridge) {
     this.host = host;
     this.bridge = bridge;
+  }
+
+  isActiveRequest(requestId: number): boolean {
+    return this.activeReqId !== 0 && this.activeReqId === requestId;
   }
 
   applyDaemonStatus(status: {
@@ -130,7 +136,17 @@ export class SelectionLookupController {
     if (status.health === "ready") {
       this.suppressedByFailure = false;
       this.failureToastShown = false;
+      if (
+        this.lastHealth === "warning" &&
+        !(
+          typeof status.lookup_suppressed_until_ms === "number" &&
+          status.lookup_suppressed_until_ms > this.host.now()
+        )
+      ) {
+        this.quotaCooldownUntilMs = 0;
+      }
     }
+    this.lastHealth = status.health;
 
     if (
       typeof status.lookup_suppressed_until_ms === "number" &&
@@ -141,6 +157,40 @@ export class SelectionLookupController {
 
     if (status.lookup_paused) {
       this.dismiss("paused");
+    } else if (
+      this.sharedState &&
+      this.sharedState.phase === "loading" &&
+      this.sharedState.warming !== (status.health === "warming")
+    ) {
+      this.publishState({
+        ...this.sharedState,
+        warming: status.health === "warming",
+      });
+    }
+  }
+
+  applyQuotaCooldown(cooldownMs?: number): void {
+    const duration =
+      typeof cooldownMs === "number" && cooldownMs > 0
+        ? cooldownMs
+        : LOOKUP_QUOTA_COOLDOWN_MS;
+    this.quotaCooldownUntilMs = this.host.now() + duration;
+  }
+
+  onConnectionDropped(): void {
+    if (
+      this.activeReqId > 0 &&
+      this.sharedState &&
+      (this.sharedState.phase === "loading" || this.sharedState.phase === "streaming")
+    ) {
+      this.activeReqId = 0;
+      this.publishState({
+        ...this.sharedState,
+        phase: "error",
+        warming: false,
+        error: "Companion Daemon connection dropped.",
+      });
+      this.scheduleTransientAutoDismiss();
     }
   }
 
@@ -184,6 +234,7 @@ export class SelectionLookupController {
         this.publishState({
           ...this.sharedState,
           phase: "streaming",
+          warming: false,
           kind: frame.kind,
           headword: frame.headword,
           ipa: frame.ipa,
@@ -198,6 +249,7 @@ export class SelectionLookupController {
         const next: LookupSharedState = {
           ...this.sharedState,
           phase: "streaming",
+          warming: false,
           meaning:
             frame.field === "meaning"
               ? this.sharedState.meaning + frame.delta
@@ -217,6 +269,7 @@ export class SelectionLookupController {
         this.publishState({
           ...this.sharedState,
           phase: "streaming",
+          warming: false,
           glosses: [
             ...this.sharedState.glosses,
             { en: frame.en, zh: frame.zh },
@@ -233,6 +286,7 @@ export class SelectionLookupController {
         this.publishState({
           ...this.sharedState,
           phase: "done",
+          warming: false,
           kind: frame.kind,
           headword: frame.headword,
           ipa: frame.ipa,
@@ -382,6 +436,7 @@ export class SelectionLookupController {
       requestId: reqId,
       selection: meta.extracted.text,
       phase: authed ? "loading" : "error",
+      warming: authed && this.bridge.isWarming(),
       kind: null,
       headword: "",
       ipa: "",
@@ -530,6 +585,7 @@ export class SelectionLookupController {
           this.publishState({
             ...this.sharedState,
             phase: "error",
+            warming: false,
             error: message || "Selection Lookup failed.",
           });
           this.scheduleTransientAutoDismiss();

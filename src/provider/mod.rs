@@ -3,7 +3,7 @@ pub mod openai_compat;
 
 use crate::config::coach_config::{
     check_backend_readiness, discover_agy_binary, AntigravityAcpConfig, BackendReadiness,
-    ResolvedBackend,
+    ResolvedBackend, TimeoutConfig,
 };
 use crate::engine::CoachEngine;
 use crate::provider::acp::{AcpHealth, AntigravityAcpAdapter};
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -32,6 +33,7 @@ pub struct CompletionRequest {
     pub max_tokens: u32,
     pub json_schema_name: &'static str,
     pub json_schema: Value,
+    pub total_deadline: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +53,10 @@ pub struct ProviderError {
     pub retryable: bool,
     pub cooldown_ms: Option<u64>,
     pub cancelled: bool,
+    /// True ONLY for pre-first-token transient network or HTTP `5xx` errors eligible for
+    /// the bounded 1 silent retry (`300-500 ms` backoff). Never set for auth, quota, 404,
+    /// timeouts, loopback connection refused, or circuit-breaker-open errors.
+    pub auto_retry_transient: bool,
 }
 
 impl ProviderError {
@@ -62,6 +68,7 @@ impl ProviderError {
             retryable: false,
             cooldown_ms: None,
             cancelled: true,
+            auto_retry_transient: false,
         }
     }
 
@@ -73,6 +80,7 @@ impl ProviderError {
             retryable: false,
             cooldown_ms: None,
             cancelled: false,
+            auto_retry_transient: false,
         }
     }
 
@@ -84,6 +92,7 @@ impl ProviderError {
             retryable: false,
             cooldown_ms: None,
             cancelled: false,
+            auto_retry_transient: false,
         }
     }
 
@@ -99,6 +108,7 @@ impl ProviderError {
             retryable: false,
             cooldown_ms,
             cancelled: false,
+            auto_retry_transient: false,
         }
     }
 
@@ -114,6 +124,22 @@ impl ProviderError {
             retryable,
             cooldown_ms: None,
             cancelled: false,
+            auto_retry_transient: false,
+        }
+    }
+
+    pub fn transient_auto_retryable(
+        message: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self {
+            class: ErrorClass::TransientOrProcessError,
+            message: message.into(),
+            hint: hint.into(),
+            retryable: true,
+            cooldown_ms: None,
+            cancelled: false,
+            auto_retry_transient: true,
         }
     }
 }
@@ -123,6 +149,11 @@ impl ProviderError {
 pub trait CoachProvider: Send + Sync {
     fn backend_name(&self) -> &str;
     fn model_name(&self) -> &str;
+
+    /// Effective timeout budgets (`warmup_ms`, `ttft_ms`, `chunk_idle_ms`, `total_ms`).
+    fn timeouts(&self) -> TimeoutConfig {
+        TimeoutConfig::default()
+    }
 
     /// Whether blank-whitespace / malformed JSON responses should trigger the bounded
     /// 1 silent retry (e.g. DeepSeek `json_object` blank-whitespace failure mode).
