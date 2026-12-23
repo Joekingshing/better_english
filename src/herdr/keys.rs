@@ -1,3 +1,4 @@
+use crate::daemon::runtime::atomic_write_file;
 use crate::herdr::now_backup_timestamp;
 use anyhow::{anyhow, Context, Result};
 use serde_json::{Map, Value};
@@ -136,26 +137,7 @@ fn unique_keys_backup_path(app_home: &Path) -> PathBuf {
 fn atomic_write_json(path: &Path, val: &Value) -> Result<()> {
     let mut rendered = serde_json::to_string_pretty(val)?;
     rendered.push('\n');
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("keys.json path has no parent"))?;
-    let mut nonce = [0u8; 4];
-    let _ = getrandom::getrandom(&mut nonce);
-    let tmp = parent.join(format!(
-        ".keys.json.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
-        std::process::id(),
-        nonce[0],
-        nonce[1],
-        nonce[2],
-        nonce[3]
-    ));
-    std::fs::write(&tmp, rendered.as_bytes())
-        .with_context(|| format!("write temp keys file {}", tmp.display()))?;
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("atomically replace {}", path.display()));
-    }
-    Ok(())
+    atomic_write_file(path, rendered.as_bytes())
 }
 
 /// Applies consent-gated global shortcut installation into `<appHome>/keys.json`.

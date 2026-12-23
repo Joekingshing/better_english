@@ -120,10 +120,25 @@ impl SystemHerdrAppRunner {
     }
 }
 
+fn herdr_command(bin: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new(bin);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(bin)
+    }
+}
+
 impl HerdrAppRunner for SystemHerdrAppRunner {
     fn check_mod(&self, app_home: &Path, mod_dir: &Path) -> Result<()> {
         let bin = Self::find_binary()?;
-        let output = Command::new(&bin)
+        let output = herdr_command(&bin)
             .arg("check")
             .arg(mod_dir)
             .env("HERDR_APP_HOME", app_home)
@@ -161,7 +176,7 @@ impl HerdrAppRunner for SystemHerdrAppRunner {
             return false;
         };
         let payload = serde_json::json!({ "name": layout_name }).to_string();
-        match Command::new(&bin)
+        match herdr_command(&bin)
             .args(["do", "layout.switch", &payload])
             .env("HERDR_APP_HOME", app_home)
             .output()
@@ -173,7 +188,7 @@ impl HerdrAppRunner for SystemHerdrAppRunner {
 
     fn herdr_version(&self, app_home: &Path) -> Option<String> {
         let bin = Self::find_binary().ok()?;
-        let output = Command::new(&bin)
+        let output = herdr_command(&bin)
             .arg("--version")
             .env("HERDR_APP_HOME", app_home)
             .output()
@@ -195,7 +210,7 @@ impl HerdrAppRunner for SystemHerdrAppRunner {
         }
 
         let bin = Self::find_binary().ok()?;
-        let output = Command::new(&bin)
+        let output = herdr_command(&bin)
             .arg("status")
             .env("HERDR_APP_HOME", app_home)
             .output()

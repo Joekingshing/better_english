@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod diff;
+pub mod json_stream;
 pub mod lookup;
 pub mod parser;
 pub mod prompt;
@@ -74,6 +75,15 @@ impl CoachEngine {
         self.provider
             .as_ref()
             .is_some_and(|p| p.is_circuit_breaker_open())
+    }
+
+    pub fn reset_circuit_breaker(&self) -> bool {
+        let Some(provider) = self.provider.as_ref() else {
+            return false;
+        };
+        let was_open = provider.is_circuit_breaker_open();
+        provider.reset_circuit_breaker();
+        was_open
     }
 
     /// Runs Prompt Coaching for `draft`, streaming typed `coach.*` frames onto `event_tx`.
@@ -162,7 +172,7 @@ impl CoachEngine {
             }
         }
 
-        let mut retry_budget = RetryBudget::new(provider.timeouts().total_ms);
+        let retry_budget = Arc::new(RetryBudget::new(provider.timeouts().total_ms));
         let mut repair_hint: Option<String> = None;
         let mut emitted_any_stream_frame = false;
         let mut fallback_parsed: Option<ParsedCoachResponse> = None;
@@ -190,6 +200,7 @@ impl CoachEngine {
                 json_schema_name: "prompt_coaching_v1",
                 json_schema: prompt_coaching_schema(),
                 total_deadline: Some(retry_budget.total_deadline()),
+                retry_budget: Some(Arc::clone(&retry_budget)),
             };
 
             let (chunk_tx, mut chunk_rx) = mpsc::channel::<String>(64);
@@ -283,11 +294,12 @@ impl CoachEngine {
                     && should_auto_retry_provider_error(&err, attempt_saw_first_token)
                 {
                     if let Some(backoff) = retry_budget.next_transient_backoff() {
-                        retry_budget.consume_retry();
-                        if !sleep_backoff_cancellable(backoff, &cancel).await {
-                            return;
+                        if retry_budget.consume_retry() {
+                            if !sleep_backoff_cancellable(backoff, &cancel).await {
+                                return;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
                 break Some(err);

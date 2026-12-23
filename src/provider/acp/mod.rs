@@ -17,7 +17,6 @@ use crate::provider::{CoachProvider, CompletionRequest, ProviderError};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -935,11 +934,14 @@ impl CoachProvider for AntigravityAcpAdapter {
         chunk_tx: mpsc::Sender<String>,
         cancel: CancellationToken,
     ) -> Result<(), ProviderError> {
-        let started = Instant::now();
+        let retry_budget = req.retry_budget.clone().unwrap_or_else(|| {
+            Arc::new(crate::engine::resilience::RetryBudget::new(
+                self.inner.config.timeouts.total_ms,
+            ))
+        });
         let total_deadline = req
             .total_deadline
-            .unwrap_or_else(|| started + Duration::from_millis(self.inner.config.timeouts.total_ms));
-        let mut crash_retried = false;
+            .unwrap_or_else(|| retry_budget.total_deadline());
 
         loop {
             if cancel.is_cancelled() {
@@ -969,9 +971,8 @@ impl CoachProvider for AntigravityAcpAdapter {
                     if self.circuit_breaker_open() {
                         return Err(circuit_breaker_open_error());
                     }
-                    // Bounded max 1 silent retry ONLY on pre-first-token subprocess crash.
-                    if !saw_first_chunk && !crash_retried {
-                        crash_retried = true;
+                    // Bounded max 1 silent retry across engine + adapter ONLY on pre-first-token crash.
+                    if !saw_first_chunk && retry_budget.consume_retry() {
                         continue;
                     }
                     return Err(ProviderError::transient(
@@ -1456,45 +1457,14 @@ pub fn ensure_acp_agent_file(coach_home: &Path) -> std::io::Result<PathBuf> {
 
     let content = render_herdr_coach_agent_markdown();
 
-    // Stage temporary file outside `acp-cwd` so `acp-cwd` never contains stray files.
-    let mut nonce = [0u8; 4];
-    let _ = getrandom::getrandom(&mut nonce);
-    let tmp_path = coach_home.join(format!(
-        "herdr-coach.md.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
-        std::process::id(),
-        nonce[0],
-        nonce[1],
-        nonce[2],
-        nonce[3]
-    ));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, &agent_file) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    // Stage temporary file strictly outside `acp-cwd` so `acp-cwd` never contains stray files.
+    crate::daemon::runtime::atomic_write_private_file(
+        coach_home,
+        &agent_file,
+        "herdr-coach.md",
+        content.as_bytes(),
+    )
+    .map_err(std::io::Error::other)?;
 
     Ok(acp_cwd)
 }

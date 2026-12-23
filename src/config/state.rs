@@ -1,3 +1,4 @@
+use crate::daemon::runtime::atomic_write_file;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -16,6 +17,8 @@ pub struct PersistedState {
     pub expanded_height_px: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_herdr_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_coach_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_coach_hash: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -36,6 +39,7 @@ impl Default for PersistedState {
             lookup_paused: false,
             expanded_height_px: DEFAULT_EXPANDED_HEIGHT_PX,
             synced_herdr_version: None,
+            synced_coach_version: None,
             main_coach_hash: None,
             sync_needed: false,
             last_update_check_at: None,
@@ -69,24 +73,8 @@ impl PersistedState {
     }
 
     pub fn save(&self, coach_home: &Path) -> Result<()> {
-        std::fs::create_dir_all(coach_home)?;
         let path = coach_home.join("state.json");
-        let mut nonce = [0u8; 4];
-        let _ = getrandom::getrandom(&mut nonce);
-        let tmp = coach_home.join(format!(
-            "state.json.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
-            std::process::id(),
-            nonce[0],
-            nonce[1],
-            nonce[2],
-            nonce[3]
-        ));
         let bytes = serde_json::to_vec_pretty(self)?;
-        std::fs::write(&tmp, bytes)?;
-        if let Err(err) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        Ok(())
+        atomic_write_file(&path, &bytes)
     }
 }

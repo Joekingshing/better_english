@@ -1,3 +1,9 @@
+pub use crate::engine::json_stream::FinalParseError;
+
+use crate::engine::json_stream::{
+    resolve_leading_fence, strip_markdown_fences, JsonObjectAccumulator, JsonStringDecoder,
+    SkipStep, SkipValueState,
+};
 use crate::engine::protection::{replace_placeholders_for_preview, MaskedBlock};
 use crate::ws::protocol::{CoachChip, CoachStatus};
 use serde::Deserialize;
@@ -12,12 +18,6 @@ pub enum CoachStreamEvent {
     Note(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FinalParseError {
-    BlankWhitespace,
-    MalformedJson(String),
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParsedCoachResponse {
@@ -28,132 +28,9 @@ pub struct ParsedCoachResponse {
 }
 
 #[derive(Debug, Clone)]
-enum StringDecodeState {
-    Normal,
-    Escape,
-    UnicodeHex { buf: [u8; 4], len: usize },
-}
-
-#[derive(Debug, Clone)]
-struct JsonStringDecoder {
-    state: StringDecodeState,
-    pending_high_surrogate: Option<u16>,
-    out: String,
-}
-
-impl JsonStringDecoder {
-    fn new() -> Self {
-        Self {
-            state: StringDecodeState::Normal,
-            pending_high_surrogate: None,
-            out: String::new(),
-        }
-    }
-
-    /// Feeds one character from inside a JSON string (after the opening `"`).
-    /// Returns `true` when the closing `"` is consumed.
-    fn feed(&mut self, ch: char) -> bool {
-        match &mut self.state {
-            StringDecodeState::Normal => {
-                if ch == '\\' {
-                    self.state = StringDecodeState::Escape;
-                    return false;
-                }
-                if self.pending_high_surrogate.take().is_some() {
-                    self.out.push('\u{FFFD}');
-                }
-                if ch == '"' {
-                    return true;
-                }
-                self.out.push(ch);
-                false
-            }
-            StringDecodeState::Escape => {
-                if ch == 'u' {
-                    self.state = StringDecodeState::UnicodeHex {
-                        buf: [0; 4],
-                        len: 0,
-                    };
-                    return false;
-                }
-                if self.pending_high_surrogate.take().is_some() {
-                    self.out.push('\u{FFFD}');
-                }
-                match ch {
-                    '"' => self.out.push('"'),
-                    '\\' => self.out.push('\\'),
-                    '/' => self.out.push('/'),
-                    'b' => self.out.push('\u{0008}'),
-                    'f' => self.out.push('\u{000C}'),
-                    'n' => self.out.push('\n'),
-                    'r' => self.out.push('\r'),
-                    't' => self.out.push('\t'),
-                    other => self.out.push(other),
-                }
-                self.state = StringDecodeState::Normal;
-                false
-            }
-            StringDecodeState::UnicodeHex { buf, len } => {
-                if ch.is_ascii_hexdigit() {
-                    buf[*len] = ch as u8;
-                    *len += 1;
-                    if *len == 4 {
-                        let hex = std::str::from_utf8(buf).unwrap_or("0000");
-                        let code_unit = u16::from_str_radix(hex, 16).unwrap_or(0xFFFD);
-                        self.state = StringDecodeState::Normal;
-                        self.push_utf16_unit(code_unit);
-                    }
-                    false
-                } else {
-                    // Malformed \u escape; recover cleanly without crashing.
-                    if self.pending_high_surrogate.take().is_some() {
-                        self.out.push('\u{FFFD}');
-                    }
-                    self.out.push('\u{FFFD}');
-                    self.state = StringDecodeState::Normal;
-                    ch == '"'
-                }
-            }
-        }
-    }
-
-    fn push_utf16_unit(&mut self, unit: u16) {
-        if (0xD800..=0xDBFF).contains(&unit) {
-            if self.pending_high_surrogate.take().is_some() {
-                self.out.push('\u{FFFD}');
-            }
-            self.pending_high_surrogate = Some(unit);
-        } else if (0xDC00..=0xDFFF).contains(&unit) {
-            if let Some(hi) = self.pending_high_surrogate.take() {
-                let combined =
-                    0x10000 + ((((hi as u32) - 0xD800) << 10) | ((unit as u32) - 0xDC00));
-                self.out
-                    .push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
-            } else {
-                self.out.push('\u{FFFD}');
-            }
-        } else {
-            if self.pending_high_surrogate.take().is_some() {
-                self.out.push('\u{FFFD}');
-            }
-            self.out
-                .push(char::from_u32(unit as u32).unwrap_or('\u{FFFD}'));
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 enum ArrayKind {
     Chips,
     Notes,
-}
-
-#[derive(Debug, Clone)]
-enum SkipValueState {
-    Start,
-    InString { escaped: bool },
-    Composite { depth: usize, in_string: bool, escaped: bool },
-    Primitive,
 }
 
 #[derive(Debug, Clone)]
@@ -168,12 +45,7 @@ enum ParserState {
     ReadingRewrite(JsonStringDecoder),
     ExpectArrayStart(ArrayKind),
     InChipsExpectItemOrEnd,
-    InChipsObject {
-        buf: String,
-        depth: usize,
-        in_string: bool,
-        escaped: bool,
-    },
+    InChipsObject(JsonObjectAccumulator),
     InNotesExpectItemOrEnd,
     InNotesString(JsonStringDecoder),
     SkipValue(SkipValueState),
@@ -221,7 +93,7 @@ impl IncrementalCoachParser {
         self.raw.push_str(chunk);
         let mut events = Vec::new();
 
-        if !self.resolve_leading_fence() {
+        if !resolve_leading_fence(&self.raw, &mut self.fence_resolved, &mut self.scan_pos) {
             return events;
         }
 
@@ -258,7 +130,7 @@ impl IncrementalCoachParser {
                 }
                 ParserState::ReadingKey(mut dec) => {
                     if dec.feed(ch) {
-                        ParserState::ExpectColon(dec.out)
+                        ParserState::ExpectColon(dec.into_string())
                     } else {
                         ParserState::ReadingKey(dec)
                     }
@@ -291,7 +163,7 @@ impl IncrementalCoachParser {
                 ParserState::ReadingStatus(mut dec) => {
                     if dec.feed(ch) {
                         if !self.emitted_status {
-                            match dec.out.as_str() {
+                            match dec.as_str() {
                                 "natural" => {
                                     self.emitted_status = true;
                                     events.push(CoachStreamEvent::Status(CoachStatus::Natural));
@@ -321,7 +193,7 @@ impl IncrementalCoachParser {
                 }
                 ParserState::ReadingRewrite(mut dec) => {
                     let closed = dec.feed(ch);
-                    self.emit_rewrite_delta(&dec.out, closed, &mut events);
+                    self.emit_rewrite_delta(dec.as_str(), closed, &mut events);
                     if closed {
                         ParserState::ExpectKeyOrEnd
                     } else {
@@ -347,54 +219,19 @@ impl IncrementalCoachParser {
                     } else if ch == ']' {
                         ParserState::ExpectKeyOrEnd
                     } else if ch == '{' {
-                        ParserState::InChipsObject {
-                            buf: "{".to_string(),
-                            depth: 1,
-                            in_string: false,
-                            escaped: false,
-                        }
+                        ParserState::InChipsObject(JsonObjectAccumulator::new())
                     } else {
                         ParserState::InChipsExpectItemOrEnd
                     }
                 }
-                ParserState::InChipsObject {
-                    mut buf,
-                    mut depth,
-                    mut in_string,
-                    mut escaped,
-                } => {
-                    buf.push(ch);
-                    if in_string {
-                        if escaped {
-                            escaped = false;
-                        } else if ch == '\\' {
-                            escaped = true;
-                        } else if ch == '"' {
-                            in_string = false;
+                ParserState::InChipsObject(mut acc) => {
+                    if let Some(buf) = acc.feed(ch) {
+                        if let Ok(chip) = serde_json::from_str::<CoachChip>(&buf) {
+                            events.push(CoachStreamEvent::Chip(chip));
                         }
+                        ParserState::InChipsExpectItemOrEnd
                     } else {
-                        match ch {
-                            '"' => in_string = true,
-                            '{' => depth += 1,
-                            '}' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    if let Ok(chip) = serde_json::from_str::<CoachChip>(&buf) {
-                                        events.push(CoachStreamEvent::Chip(chip));
-                                    }
-                                    self.scan_pos += ch_len;
-                                    self.state = ParserState::InChipsExpectItemOrEnd;
-                                    continue;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    ParserState::InChipsObject {
-                        buf,
-                        depth,
-                        in_string,
-                        escaped,
+                        ParserState::InChipsObject(acc)
                     }
                 }
                 ParserState::InNotesExpectItemOrEnd => {
@@ -410,82 +247,22 @@ impl IncrementalCoachParser {
                 }
                 ParserState::InNotesString(mut dec) => {
                     if dec.feed(ch) {
-                        if !dec.out.trim().is_empty() {
-                            events.push(CoachStreamEvent::Note(dec.out));
+                        let note = dec.into_string();
+                        if !note.trim().is_empty() {
+                            events.push(CoachStreamEvent::Note(note));
                         }
                         ParserState::InNotesExpectItemOrEnd
                     } else {
                         ParserState::InNotesString(dec)
                     }
                 }
-                ParserState::SkipValue(skip) => match skip {
-                    SkipValueState::Start => {
-                        if ch.is_whitespace() {
-                            ParserState::SkipValue(SkipValueState::Start)
-                        } else if ch == '"' {
-                            ParserState::SkipValue(SkipValueState::InString { escaped: false })
-                        } else if ch == '{' || ch == '[' {
-                            ParserState::SkipValue(SkipValueState::Composite {
-                                depth: 1,
-                                in_string: false,
-                                escaped: false,
-                            })
-                        } else {
-                            ParserState::SkipValue(SkipValueState::Primitive)
-                        }
-                    }
-                    SkipValueState::InString { escaped } => {
-                        if escaped {
-                            ParserState::SkipValue(SkipValueState::InString { escaped: false })
-                        } else if ch == '\\' {
-                            ParserState::SkipValue(SkipValueState::InString { escaped: true })
-                        } else if ch == '"' {
-                            ParserState::ExpectKeyOrEnd
-                        } else {
-                            ParserState::SkipValue(SkipValueState::InString { escaped: false })
-                        }
-                    }
-                    SkipValueState::Composite {
-                        mut depth,
-                        mut in_string,
-                        mut escaped,
+                ParserState::SkipValue(skip) => match skip.step(ch) {
+                    SkipStep::Continue(next) => ParserState::SkipValue(next),
+                    SkipStep::Done {
+                        consume: should_consume,
                     } => {
-                        if in_string {
-                            if escaped {
-                                escaped = false;
-                            } else if ch == '\\' {
-                                escaped = true;
-                            } else if ch == '"' {
-                                in_string = false;
-                            }
-                        } else {
-                            match ch {
-                                '"' => in_string = true,
-                                '{' | '[' => depth += 1,
-                                '}' | ']' => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        self.scan_pos += ch_len;
-                                        self.state = ParserState::ExpectKeyOrEnd;
-                                        continue;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        ParserState::SkipValue(SkipValueState::Composite {
-                            depth,
-                            in_string,
-                            escaped,
-                        })
-                    }
-                    SkipValueState::Primitive => {
-                        if ch == ',' || ch == '}' {
-                            consume = false;
-                            ParserState::ExpectKeyOrEnd
-                        } else {
-                            ParserState::SkipValue(SkipValueState::Primitive)
-                        }
+                        consume = should_consume;
+                        ParserState::ExpectKeyOrEnd
                     }
                 },
                 ParserState::Done => ParserState::Done,
@@ -497,35 +274,6 @@ impl IncrementalCoachParser {
         }
 
         events
-    }
-
-    fn resolve_leading_fence(&mut self) -> bool {
-        if self.fence_resolved {
-            return true;
-        }
-        let trimmed_offset = self
-            .raw
-            .find(|c: char| !c.is_whitespace())
-            .unwrap_or(self.raw.len());
-        let rest = &self.raw[trimmed_offset..];
-        if rest.is_empty() {
-            return false;
-        }
-        if rest.starts_with("```") {
-            if let Some(nl) = rest.find('\n') {
-                self.scan_pos = trimmed_offset + nl + 1;
-                self.fence_resolved = true;
-                return true;
-            }
-            return false;
-        }
-        // Still possibly receiving opening backticks (` or ``)
-        if rest.len() < 3 && rest.chars().all(|c| c == '`') {
-            return false;
-        }
-        self.scan_pos = trimmed_offset;
-        self.fence_resolved = true;
-        true
     }
 
     fn emit_rewrite_delta(
@@ -561,29 +309,7 @@ impl IncrementalCoachParser {
 
     /// Strips optional Markdown code fences and strictly parses the final JSON payload.
     pub fn finish(&self) -> Result<ParsedCoachResponse, FinalParseError> {
-        let trimmed = self.raw.trim();
-        if trimmed.is_empty() {
-            return Err(FinalParseError::BlankWhitespace);
-        }
-
-        let mut body = trimmed;
-        if let Some(after_open) = body.strip_prefix("```") {
-            if let Some(nl) = after_open.find('\n') {
-                body = &after_open[nl + 1..];
-            } else {
-                return Err(FinalParseError::MalformedJson(
-                    "Incomplete Markdown code fence".to_string(),
-                ));
-            }
-        }
-        body = body.trim();
-        if let Some(before_close) = body.strip_suffix("```") {
-            body = before_close.trim();
-        }
-        if body.is_empty() {
-            return Err(FinalParseError::BlankWhitespace);
-        }
-
+        let body = strip_markdown_fences(&self.raw)?;
         let parsed: ParsedCoachResponse = serde_json::from_str(body)
             .map_err(|err| FinalParseError::MalformedJson(err.to_string()))?;
 

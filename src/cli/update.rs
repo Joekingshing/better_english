@@ -228,6 +228,8 @@ fn extract_binary_from_asset(asset_name: &str, bytes: &[u8]) -> Result<Vec<u8>> 
 
         #[cfg(windows)]
         let status = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let script = format!(
                 "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
                 archive.display().to_string().replace('\'', "''"),
@@ -235,6 +237,7 @@ fn extract_binary_from_asset(asset_name: &str, bytes: &[u8]) -> Result<Vec<u8>> 
             );
             Command::new("powershell")
                 .args(["-NoProfile", "-Command", &script])
+                .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .context("invoke PowerShell Expand-Archive")?
         };
@@ -339,7 +342,9 @@ pub fn cmd_update(force: bool) -> Result<()> {
             "herdr-coach is installed via Homebrew ({}).",
             current_exe.display()
         );
-        println!("Run `brew upgrade herdr-coach` to update, then `herdr-coach sync` if needed.");
+        println!(
+            "Run `brew upgrade herdr-coach` to update (mods auto-sync on next Herdr start, or run `herdr-coach sync` immediately)."
+        );
         return Ok(());
     }
 

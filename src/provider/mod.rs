@@ -5,6 +5,7 @@ use crate::config::coach_config::{
     check_backend_readiness, discover_agy_binary, AntigravityAcpConfig, BackendReadiness,
     ResolvedBackend, TimeoutConfig,
 };
+use crate::engine::resilience::RetryBudget;
 use crate::engine::CoachEngine;
 use crate::provider::acp::{AcpHealth, AntigravityAcpAdapter};
 use crate::provider::openai_compat::OpenAiCompatAdapter;
@@ -34,6 +35,7 @@ pub struct CompletionRequest {
     pub json_schema_name: &'static str,
     pub json_schema: Value,
     pub total_deadline: Option<Instant>,
+    pub retry_budget: Option<Arc<RetryBudget>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,26 +273,11 @@ pub fn build_provider_for_backend(coach_home: &Path, backend: &ResolvedBackend) 
                 }
             }
         }
-        ResolvedBackend::Unconfigured {
-            reason,
-            hint,
-            is_default_auto,
-            ..
-        } => {
-            let (health, detail) = if *is_default_auto {
-                (
-                    DaemonHealth::Ready,
-                    Some("Companion Daemon connected".to_string()),
-                )
-            } else {
-                (DaemonHealth::Error, Some(reason.clone()))
-            };
-            BuiltProvider {
-                engine: Arc::new(CoachEngine::unconfigured(reason.clone(), hint.clone())),
-                health,
-                detail,
-                acp_health_rx: None,
-            }
-        }
+        ResolvedBackend::Unconfigured { reason, hint, .. } => BuiltProvider {
+            engine: Arc::new(CoachEngine::unconfigured(reason.clone(), hint.clone())),
+            health: DaemonHealth::Error,
+            detail: Some(reason.clone()),
+            acp_health_rx: None,
+        },
     }
 }

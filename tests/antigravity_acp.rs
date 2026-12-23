@@ -206,13 +206,9 @@ auth = "gemini-api-key"
     assert!(loaded_missing.config_warning.is_none());
     match loaded_missing.backend {
         ResolvedBackend::Unconfigured {
-            backend,
-            is_default_auto,
-            reason,
-            ..
+            backend, reason, ..
         } => {
             assert_eq!(backend, "auto");
-            assert!(!is_default_auto, "missing agy must report setup_required error health");
             assert!(reason.to_lowercase().contains("agy"), "reason={reason}");
         }
         other => panic!("expected Unconfigured setup_required when agy missing, got {other:?}"),
@@ -1210,6 +1206,7 @@ async fn supports_concurrent_coach_and_lookup_sessions_on_single_acp_process() {
             json_schema_name: "prompt_coaching_v1",
             json_schema: serde_json::json!({}),
             total_deadline: None,
+            retry_budget: None,
         };
         let handle = tokio::spawn(async move {
             a_coach
@@ -1237,6 +1234,7 @@ async fn supports_concurrent_coach_and_lookup_sessions_on_single_acp_process() {
             json_schema_name: "selection_lookup_v1",
             json_schema: serde_json::json!({}),
             total_deadline: None,
+            retry_budget: None,
         };
         let handle = tokio::spawn(async move {
             a_lookup

@@ -11,6 +11,8 @@ pub struct RuntimeInfo {
     pub token: String,
     pub protocol_version: u32,
     pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
 }
 
 pub fn runtime_path(coach_home: &Path) -> PathBuf {
@@ -55,19 +57,54 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     }
 }
 
-pub fn write_private_file(dir: &Path, filename: &str, payload: &[u8]) -> Result<()> {
-    ensure_private_dir(dir)?;
-    let final_path = dir.join(filename);
+fn temp_sibling_path(dir: &Path, prefix: &str) -> PathBuf {
     let mut nonce = [0u8; 4];
     let _ = getrandom::getrandom(&mut nonce);
-    let tmp_path = dir.join(format!(
-        "{filename}.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
+    dir.join(format!(
+        "{prefix}.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
         std::process::id(),
         nonce[0],
         nonce[1],
         nonce[2],
         nonce[3]
-    ));
+    ))
+}
+
+/// Atomically writes `payload` to `final_path` via a nonce-suffixed sibling temp file
+/// and `fs::rename`, creating parent directories as needed and cleaning up on failure.
+pub fn atomic_write_file(final_path: &Path, payload: &[u8]) -> Result<()> {
+    let parent = final_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", final_path.display()))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create directory {}", parent.display()))?;
+    let prefix = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = temp_sibling_path(parent, &format!(".{prefix}"));
+    std::fs::write(&tmp_path, payload)
+        .with_context(|| format!("write temp file {}", tmp_path.display()))?;
+    if let Err(err) = std::fs::rename(&tmp_path, final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("atomically replace {}", final_path.display()));
+    }
+    Ok(())
+}
+
+/// Atomically writes `payload` into `final_path` with strict user-only permissions
+/// (`0600` on Unix; protected user-only NTFS DACL on Windows), staging the temp file
+/// inside `stage_dir` (which may differ from `final_path`'s parent when `final_path`
+/// lives inside an isolated directory like `acp-cwd/`).
+pub fn atomic_write_private_file(
+    stage_dir: &Path,
+    final_path: &Path,
+    tmp_prefix: &str,
+    payload: &[u8],
+) -> Result<()> {
+    ensure_private_dir(stage_dir)?;
+    let tmp_path = temp_sibling_path(stage_dir, tmp_prefix);
 
     #[cfg(unix)]
     {
@@ -107,7 +144,7 @@ pub fn write_private_file(dir: &Path, filename: &str, payload: &[u8]) -> Result<
         file.sync_all()?;
     }
 
-    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+    if let Err(err) = std::fs::rename(&tmp_path, final_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
             format!(
@@ -118,6 +155,10 @@ pub fn write_private_file(dir: &Path, filename: &str, payload: &[u8]) -> Result<
     }
 
     Ok(())
+}
+
+pub fn write_private_file(dir: &Path, filename: &str, payload: &[u8]) -> Result<()> {
+    atomic_write_private_file(dir, &dir.join(filename), filename, payload)
 }
 
 pub fn write_runtime_private(coach_home: &Path, info: &RuntimeInfo) -> Result<()> {

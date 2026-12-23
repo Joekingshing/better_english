@@ -11,7 +11,7 @@ fn non_empty_os(val: Option<&OsStr>) -> Option<&OsStr> {
     val.filter(|v| !v.is_empty())
 }
 
-fn current_home_dir() -> Option<OsString> {
+pub fn current_home_dir() -> Option<OsString> {
     if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         return Some(h);
     }

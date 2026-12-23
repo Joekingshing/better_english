@@ -1007,11 +1007,13 @@ export class CoachComposerController {
         this.applyStatus(frame.status);
         this.host.notifyRender();
         break;
-      case "auth.error":
+      case "auth.error": {
         this.wsAuthed = false;
         this.authRejected = true;
         this.selfHealAttempted = true;
         this.health = "error";
+        const failureClass: "setup_required" | "auth_failed" =
+          frame.code === "protocol_mismatch" ? "setup_required" : "auth_failed";
         if (frame.code === "protocol_mismatch") {
           this.protocolMismatchBadge = "run herdr-coach sync";
           const rawMsg = frame.message?.trim() ?? "";
@@ -1024,8 +1026,17 @@ export class CoachComposerController {
           this.protocolMismatchBadge = null;
           this.detail = frame.message || "Authentication failed";
         }
+        this.lookup.applyDaemonStatus({
+          health: "error",
+          backend: this.backend,
+          model: this.model,
+          lookup_paused: this.lookupPaused,
+          detail: this.detail,
+          failure_class: failureClass,
+        });
         this.host.notifyRender();
         break;
+      }
       case "status.update":
         this.applyStatus(frame);
         this.host.notifyRender();
@@ -1077,11 +1088,13 @@ export class CoachComposerController {
         this.coachWarnings = [...frame.token_warnings];
         this.coachTiming = frame.timing_ms;
         this.coachCached = frame.cached;
-        if (!frame.cached && !this.configWarning && this.health !== "ready") {
-          this.health = "ready";
-          this.detail = null;
+        if (!frame.cached) {
+          if (!this.configWarning && this.health !== "ready") {
+            this.health = "ready";
+            this.detail = null;
+          }
+          this.lookup.onManualCoachSucceeded();
         }
-        this.lookup.onManualCoachSucceeded();
         this.host.notifyRender();
         break;
       case "request.cancelled":

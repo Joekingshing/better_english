@@ -41,9 +41,9 @@ export interface LookupConfig {
 }
 
 export const DEFAULT_LOOKUP_CONFIG: LookupConfig = {
-  settle_ms: 250,
-  max_chars: 500,
-  max_lines: 4,
+  settle_ms: LOOKUP_DEFAULT_SETTLE_MS,
+  max_chars: LOOKUP_DEFAULT_MAX_CHARS,
+  max_lines: LOOKUP_DEFAULT_MAX_LINES,
   enable_non_agent_panes: true,
 };
 
@@ -136,6 +136,9 @@ export type ClientFrame =
       type: "request.cancel";
       lane: RequestLane;
       request_id: number;
+    }
+  | {
+      type: "provider.reset_circuit_breaker";
     };
 
 export type ServerFrame =
@@ -246,6 +249,10 @@ export type ServerFrame =
       hint: string;
       retryable: boolean;
       cooldown_ms?: number;
+    }
+  | {
+      type: "provider.circuit_breaker_reset";
+      was_open: boolean;
     };
 
 export interface LookupSharedState {

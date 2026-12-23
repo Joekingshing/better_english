@@ -123,6 +123,8 @@ pub enum ClientFrame {
         lane: RequestLane,
         request_id: u64,
     },
+    #[serde(rename = "provider.reset_circuit_breaker")]
+    ProviderResetCircuitBreaker,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +250,10 @@ pub enum ServerFrame {
         retryable: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         cooldown_ms: Option<u64>,
+    },
+    #[serde(rename = "provider.circuit_breaker_reset")]
+    ProviderCircuitBreakerReset {
+        was_open: bool,
     },
 }
 

@@ -1,7 +1,5 @@
-use crate::config::{resolve_app_home, resolve_coach_home};
-use crate::daemon::{default_auth_timeout, ensure_daemon, run_daemon};
-use crate::herdr::installer::auto_sync_layout_on_ensure;
-use crate::herdr::SystemHerdrAppRunner;
+use crate::config::resolve_coach_home;
+use crate::daemon::{default_auth_timeout, ensure_daemon, run_daemon, try_ensure_warm_sync};
 use crate::ws::DEFAULT_IDLE_GRACE;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -9,16 +7,19 @@ use std::time::Duration;
 
 pub fn cmd_ensure(idle_grace_ms: Option<u64>) -> Result<()> {
     let coach_home = resolve_coach_home()?;
+
+    // Fast synchronous warm path (< 10 ms): probe running daemon FIRST without spawning
+    // `herdr-app --version` or even constructing a Tokio runtime.
+    if let Some(out) = try_ensure_warm_sync(&coach_home) {
+        println!("{}", serde_json::to_string(&out)?);
+        return Ok(());
+    }
+
+    // Cold path: start detached daemon (which performs Herdr-version and coach-version auto-sync).
     let current_exe = std::env::current_exe().context("resolve current executable path")?;
     let idle_grace = idle_grace_ms
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_IDLE_GRACE);
-
-    // Best-effort auto-sync of `main-coach` on Herdr upgrade (never blocks daemon boot).
-    if let Ok(app_home) = resolve_app_home() {
-        let runner = SystemHerdrAppRunner;
-        let _ = auto_sync_layout_on_ensure(&app_home, &coach_home, &runner);
-    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

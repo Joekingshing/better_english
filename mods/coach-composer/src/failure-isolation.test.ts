@@ -791,4 +791,183 @@ describe("Failure isolation & WS self-healing (Seam 3: HerdrHost)", () => {
       await controller.close();
     }
   });
+
+  it("keeps quota cooldown and lookup suppression active on cached coach.done, clearing only on live completion", async () => {
+    const host = new FakeResilienceHost();
+    const controller = await bootWithStatus(host, "ready");
+
+    const triggerLookup = async () => {
+      controller.onWindowMouseUp({ position: { x: 200, y: 150 }, clickCount: 1 });
+      const active = host.activeAfterTimers().find((t) => t.ms === LOOKUP_DEFAULT_SETTLE_MS);
+      if (active) {
+        host.fireLastAfterTimer(LOOKUP_DEFAULT_SETTLE_MS);
+      }
+      await flushMicrotasks();
+    };
+
+    // 1. Trigger quota cooldown on coach lane (45s Retry-After)
+    controller.onDraftChanged("trigger quota cooldown");
+    controller.handleEnter();
+    await flushMicrotasks();
+    const errReqId = Number(host.lastWs!.sentFrames().at(-1)!.request_id);
+    host.lastWs!.pushIncoming({
+      type: "request.error",
+      lane: "coach",
+      request_id: errReqId,
+      error_class: "quota_or_rate_limited",
+      message: "HTTP 429 Too Many Requests",
+      hint: "Wait 45s or switch Coach Backend.",
+      retryable: false,
+      cooldown_ms: 45_000,
+    });
+    await flushMicrotasks();
+    assert.equal(controller.getSnapshot().health, "warning");
+
+    // 2. Cached coach.done MUST NOT clear quota cooldown or restore health to ready
+    controller.onDraftChanged("previously cached draft");
+    controller.handleEnter();
+    await flushMicrotasks();
+    const cachedReqId = Number(host.lastWs!.sentFrames().at(-1)!.request_id);
+    host.lastWs!.pushIncoming({
+      type: "coach.done",
+      request_id: cachedReqId,
+      status: "rewrite",
+      preview_rewrite: "Previously cached draft.",
+      final_rewrite: "Previously cached draft.",
+      rewrite_segments: [],
+      chips: [],
+      notes: [],
+      token_warnings: [],
+      cached: true,
+      timing_ms: { ttft: 1, total: 1 },
+    });
+    await flushMicrotasks();
+
+    assert.equal(
+      controller.getSnapshot().health,
+      "warning",
+      "cached coach.done must not clear Amber quota warning",
+    );
+    const overlaysBefore = host.openedOverlays.length;
+    await triggerLookup();
+    assert.equal(
+      host.openedOverlays.length,
+      overlaysBefore,
+      "cached coach.done must NOT clear active Selection Lookup quota cooldown",
+    );
+
+    // 3. Live manual retry (cached: false) DOES clear cooldown & restores ready health
+    controller.requestCoaching(true);
+    await flushMicrotasks();
+    const liveReqId = Number(host.lastWs!.sentFrames().at(-1)!.request_id);
+    host.lastWs!.pushIncoming({
+      type: "coach.done",
+      request_id: liveReqId,
+      status: "rewrite",
+      preview_rewrite: "Live retried draft.",
+      final_rewrite: "Live retried draft.",
+      rewrite_segments: [],
+      chips: [],
+      notes: [],
+      token_warnings: [],
+      cached: false,
+      timing_ms: { ttft: 110, total: 210 },
+    });
+    await flushMicrotasks();
+
+    assert.equal(controller.getSnapshot().health, "ready");
+    await triggerLookup();
+    assert.equal(
+      host.openedOverlays.length,
+      overlaysBefore + 1,
+      "live coach.done (cached: false) must clear Selection Lookup quota cooldown",
+    );
+
+    await controller.close();
+  });
+
+  it("suppresses Selection Lookup with 1-time debounced toast on auth.error (protocol_mismatch and invalid_token) until healthy", async () => {
+    for (const code of ["protocol_mismatch", "invalid_token"] as const) {
+      const host = new FakeResilienceHost();
+      const controller = new CoachComposerController(host, DEFAULT_BINS);
+      controller.init();
+      await flushMicrotasks();
+
+      const triggerLookup = async () => {
+        controller.onWindowMouseUp({ position: { x: 200, y: 150 }, clickCount: 1 });
+        const active = host.activeAfterTimers().find((t) => t.ms === LOOKUP_DEFAULT_SETTLE_MS);
+        if (active) {
+          host.fireLastAfterTimer(LOOKUP_DEFAULT_SETTLE_MS);
+        }
+        await flushMicrotasks();
+      };
+
+      host.lastWs!.pushIncoming({
+        type: "auth.error",
+        code,
+        message:
+          code === "protocol_mismatch"
+            ? "Protocol version mismatch; run herdr-coach sync"
+            : "Invalid authentication token",
+      });
+      host.lastWs!.failRead(new Error("closed after auth.error"));
+      await flushMicrotasks();
+
+      assert.equal(controller.getSnapshot().health, "error");
+      assert.equal(
+        host.toasts.length,
+        1,
+        `auth.error(${code}) must emit 1-time debounced notifyToast`,
+      );
+
+      // Multiple selections must be suppressed with zero error overlays and zero extra toasts
+      await triggerLookup();
+      await triggerLookup();
+      assert.equal(
+        host.openedOverlays.length,
+        0,
+        `auth.error(${code}) must suppress Selection Lookup auto-popup`,
+      );
+      assert.equal(
+        host.toasts.length,
+        1,
+        `auth.error(${code}) toast must stay debounced to 1`,
+      );
+
+      // Reconnecting cleanly with healthy ready status restores Selection Lookup
+      await controller.bootDaemon();
+      await flushMicrotasks();
+      host.lastWs!.pushIncoming({
+        type: "auth.ok",
+        protocol_version: PROTOCOL_VERSION,
+        daemon_version: "0.1.0",
+        min_herdr_version: "0.1.21",
+        state: { lookup_paused: false, expanded_height_px: 216 },
+        status: {
+          health: "ready",
+          backend: "deepseek",
+          model: "deepseek-flash",
+          lookup_paused: false,
+          badges: [],
+          detail: null,
+          lookup_config: {
+            settle_ms: LOOKUP_DEFAULT_SETTLE_MS,
+            max_chars: 500,
+            max_lines: 4,
+            enable_non_agent_panes: true,
+          },
+        },
+      });
+      await flushMicrotasks();
+
+      await triggerLookup();
+      assert.equal(
+        host.openedOverlays.length,
+        1,
+        `Selection Lookup must resume after healthy auth.ok following ${code}`,
+      );
+
+      await controller.close();
+    }
+  });
 });

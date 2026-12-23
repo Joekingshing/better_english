@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use crate::config::current_home_dir;
 use std::path::{Path, PathBuf};
 
 /// Injectable filesystem/environment snapshot for deterministic host-native `agy` discovery.
@@ -41,25 +41,6 @@ impl AgyDiscoveryEnv {
             local_app_data,
             unix_system_candidates,
         }
-    }
-}
-
-fn current_home_dir() -> Option<OsString> {
-    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return Some(h);
-    }
-    if let Some(h) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        return Some(h);
-    }
-    match (
-        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
-        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
-    ) {
-        (Some(mut drive), Some(path)) => {
-            drive.push(path);
-            Some(drive)
-        }
-        _ => None,
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::provider::{ErrorClass, ProviderError};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
@@ -8,12 +9,13 @@ pub const RETRY_BACKOFF_MAX_MS: u64 = 500;
 pub const DEFAULT_RATE_LIMIT_COOLDOWN_MS: u64 = 5 * 60 * 1000;
 
 /// Enforces the bounded silent-retry cap (max 1 retry) and shared end-to-end `total_ms`
-/// deadline across all attempts of a single Prompt Coaching or Selection Lookup request.
-#[derive(Debug, Clone)]
+/// deadline across all attempts of a single Prompt Coaching or Selection Lookup request,
+/// shared via `Arc<RetryBudget>` between `CoachEngine` and `CoachProvider` adapters.
+#[derive(Debug)]
 pub struct RetryBudget {
     started: Instant,
     total_deadline: Instant,
-    retries_used: usize,
+    retries_used: AtomicUsize,
     max_retries: usize,
 }
 
@@ -24,7 +26,7 @@ impl RetryBudget {
         Self {
             started,
             total_deadline,
-            retries_used: 0,
+            retries_used: AtomicUsize::new(0),
             max_retries: MAX_SILENT_RETRIES,
         }
     }
@@ -41,16 +43,32 @@ impl RetryBudget {
         self.total_deadline.saturating_duration_since(Instant::now())
     }
 
-    pub fn can_retry(&self) -> bool {
-        self.retries_used < self.max_retries && !self.remaining_total().is_zero()
+    pub fn retries_used(&self) -> usize {
+        self.retries_used.load(Ordering::SeqCst)
     }
 
-    pub fn consume_retry(&mut self) -> bool {
-        if !self.can_retry() {
+    pub fn can_retry(&self) -> bool {
+        self.retries_used.load(Ordering::SeqCst) < self.max_retries
+            && !self.remaining_total().is_zero()
+    }
+
+    pub fn consume_retry(&self) -> bool {
+        if self.remaining_total().is_zero() {
             return false;
         }
-        self.retries_used += 1;
-        true
+        let mut cur = self.retries_used.load(Ordering::SeqCst);
+        while cur < self.max_retries {
+            match self.retries_used.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        false
     }
 
     /// Computes a jittered backoff strictly within `300..=500 ms` for pre-first-token
