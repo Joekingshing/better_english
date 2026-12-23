@@ -1,13 +1,39 @@
+use crate::provider::acp::discovery::{discover_agy_binary_with, AgyDiscoveryEnv};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_WARMUP_MS: u64 = 15_000;
 pub const DEFAULT_TTFT_MS: u64 = 10_000;
 pub const DEFAULT_LOCAL_TTFT_MS: u64 = 15_000;
 pub const DEFAULT_CHUNK_IDLE_MS: u64 = 8_000;
 pub const DEFAULT_TOTAL_MS: u64 = 25_000;
+pub const DEFAULT_ANTIGRAVITY_MODEL: &str = "gemini-helium";
+pub const DEFAULT_ANTIGRAVITY_THOUGHT_LEVEL: &str = "low";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AntigravityAuth {
+    #[default]
+    #[serde(rename = "agy-login")]
+    AgyLogin,
+    #[serde(rename = "gemini-api-key")]
+    GeminiApiKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityAcpConfig {
+    pub name: String,
+    pub binary_path: PathBuf,
+    pub model: String,
+    pub thought_level: String,
+    pub auth: AntigravityAuth,
+    /// Optional secret from `secrets.toml` (#21), consulted after `GEMINI_API_KEY` env
+    /// when `auth == GeminiApiKey` (spec §6.2: env > secrets.toml).
+    pub secrets_api_key: Option<String>,
+    pub coach_home: PathBuf,
+    pub timeouts: TimeoutConfig,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,16 +65,17 @@ pub struct OpenAiCompatConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResolvedBackend {
+    /// Host-native Antigravity CLI ACP stdio subprocess backend.
+    AntigravityAcp(AntigravityAcpConfig),
     /// Configured OpenAI-compatible HTTP/SSE backend (preset or custom).
     OpenAiCompat(OpenAiCompatConfig),
-    /// No active OpenAI-compatible backend configured yet (e.g. `auto` or `antigravity`
-    /// prior to AntigravityAcpAdapter landing, or missing API key / invalid backend).
+    /// No usable Coach Backend configured or discovered (reports `setup_required`).
     Unconfigured {
         backend: String,
         model: String,
         reason: String,
         hint: String,
-        /// True when no config.toml exists yet (keeps walking-skeleton default healthy).
+        /// Reserved for legacy walking-skeleton compatibility (false for missing `agy`).
         is_default_auto: bool,
     },
 }
@@ -93,6 +120,9 @@ struct RawBackendOverride {
     api_key_env: Option<String>,
     structured_output_mode: Option<StructuredOutputMode>,
     extra_body: Option<toml::Table>,
+    thought_level: Option<String>,
+    binary_path: Option<String>,
+    auth: Option<AntigravityAuth>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,23 +236,13 @@ fn toml_table_to_json_map(table: &toml::Table) -> Map<String, Value> {
 }
 
 /// Loads minimal `config.toml` from `<coachHome>/config.toml` and resolves the active
-/// Coach Backend configuration + built-in OpenAI-compatible presets.
+/// Coach Backend configuration + built-in presets (`antigravity` + OpenAI-compatible presets).
 pub fn load_coach_config(coach_home: &Path) -> LoadedCoachConfig {
+    let discovery = AgyDiscoveryEnv::from_system();
     let path = coach_home.join("config.toml");
     let raw_text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return LoadedCoachConfig {
-                backend: ResolvedBackend::Unconfigured {
-                    backend: "auto".to_string(),
-                    model: String::new(),
-                    reason: "No Coach Backend configured yet".to_string(),
-                    hint: "Configure an OpenAI-compatible backend in config.toml (e.g. deepseek, openai, gemini, ollama, or llama-server).".to_string(),
-                    is_default_auto: true,
-                },
-                config_warning: None,
-            };
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => {
             return LoadedCoachConfig {
                 backend: ResolvedBackend::Unconfigured {
@@ -237,10 +257,82 @@ pub fn load_coach_config(coach_home: &Path) -> LoadedCoachConfig {
         }
     };
 
-    load_coach_config_from_str(&raw_text)
+    load_coach_config_with_discovery(coach_home, &raw_text, &discovery)
 }
 
 pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
+    let discovery = AgyDiscoveryEnv::from_system();
+    let fallback_home = crate::config::resolve_coach_home().unwrap_or_default();
+    load_coach_config_with_discovery(&fallback_home, raw_text, &discovery)
+}
+
+fn resolve_antigravity_backend(
+    backend_label: &str,
+    coach_home: &Path,
+    override_cfg: Option<&RawBackendOverride>,
+    timeouts_raw: &RawTimeoutsSection,
+    discovery: &AgyDiscoveryEnv,
+) -> ResolvedBackend {
+    let model = override_cfg
+        .and_then(|o| o.model.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_ANTIGRAVITY_MODEL.to_string());
+    let thought_level = override_cfg
+        .and_then(|o| o.thought_level.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_ANTIGRAVITY_THOUGHT_LEVEL.to_string());
+    let auth = override_cfg.and_then(|o| o.auth).unwrap_or_default();
+    let explicit_binary = override_cfg
+        .and_then(|o| o.binary_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+
+    match discover_agy_binary_with(explicit_binary, discovery) {
+        Some(binary_path) => ResolvedBackend::AntigravityAcp(AntigravityAcpConfig {
+            name: "antigravity".to_string(),
+            binary_path,
+            model,
+            thought_level,
+            auth,
+            secrets_api_key: None,
+            coach_home: coach_home.to_path_buf(),
+            timeouts: TimeoutConfig {
+                warmup_ms: timeouts_raw.warmup_ms.unwrap_or(DEFAULT_WARMUP_MS),
+                ttft_ms: timeouts_raw.ttft_ms.unwrap_or(DEFAULT_TTFT_MS),
+                chunk_idle_ms: timeouts_raw.chunk_idle_ms.unwrap_or(DEFAULT_CHUNK_IDLE_MS),
+                total_ms: timeouts_raw.total_ms.unwrap_or(DEFAULT_TOTAL_MS),
+            },
+        }),
+        None => {
+            let reason = match explicit_binary {
+                Some(p) => format!(
+                    "Antigravity CLI (`agy`) not found at configured binary_path `{}`",
+                    p.display()
+                ),
+                None => "Antigravity CLI (`agy`) not found in PATH or default install locations"
+                    .to_string(),
+            };
+            ResolvedBackend::Unconfigured {
+                backend: backend_label.to_string(),
+                model: if backend_label == "antigravity" {
+                    model
+                } else {
+                    String::new()
+                },
+                reason,
+                hint: "Install Antigravity CLI (`agy`), set [backends.antigravity].binary_path, or run `herdr-coach use <name>` to pick another Coach Backend.".to_string(),
+                is_default_auto: false,
+            }
+        }
+    }
+}
+
+pub fn load_coach_config_with_discovery(
+    coach_home: &Path,
+    raw_text: &str,
+    discovery: &AgyDiscoveryEnv,
+) -> LoadedCoachConfig {
     let parsed: RawConfigFile = match toml::from_str(raw_text) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -260,31 +352,26 @@ pub fn load_coach_config_from_str(raw_text: &str) -> LoadedCoachConfig {
     let backend_name = parsed.coach.backend.trim();
     if backend_name.is_empty() || backend_name == "auto" {
         return LoadedCoachConfig {
-            backend: ResolvedBackend::Unconfigured {
-                backend: "auto".to_string(),
-                model: String::new(),
-                reason: "Coach Backend `auto` requires Antigravity ACP or an explicit OpenAI-compatible backend".to_string(),
-                hint: "Set [coach] backend = \"deepseek\" | \"openai\" | \"gemini\" | \"ollama\" | \"llama-server\" in config.toml.".to_string(),
-                is_default_auto: true,
-            },
+            backend: resolve_antigravity_backend(
+                "auto",
+                coach_home,
+                parsed.backends.get("antigravity"),
+                &parsed.timeouts,
+                discovery,
+            ),
             config_warning: None,
         };
     }
 
     if backend_name == "antigravity" {
-        let model = parsed
-            .backends
-            .get("antigravity")
-            .and_then(|o| o.model.clone())
-            .unwrap_or_else(|| "gemini-helium".to_string());
         return LoadedCoachConfig {
-            backend: ResolvedBackend::Unconfigured {
-                backend: "antigravity".to_string(),
-                model,
-                reason: "AntigravityAcpAdapter is not configured in this build".to_string(),
-                hint: "Select an OpenAI-compatible preset in config.toml or upgrade once Antigravity ACP is enabled.".to_string(),
-                is_default_auto: false,
-            },
+            backend: resolve_antigravity_backend(
+                "antigravity",
+                coach_home,
+                parsed.backends.get("antigravity"),
+                &parsed.timeouts,
+                discovery,
+            ),
             config_warning: None,
         };
     }

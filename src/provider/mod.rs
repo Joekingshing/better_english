@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod openai_compat;
 
 use async_trait::async_trait;
@@ -118,6 +119,17 @@ pub trait CoachProvider: Send + Sync {
     fn supports_blank_json_retry(&self) -> bool {
         false
     }
+
+    /// Resets any open process circuit breaker (e.g. on manual retry, config reload, or doctor).
+    fn reset_circuit_breaker(&self) {}
+
+    /// Returns true if the provider's circuit breaker is currently open.
+    fn is_circuit_breaker_open(&self) -> bool {
+        false
+    }
+
+    /// Gracefully terminates any long-lived backend subprocesses owned by this provider.
+    async fn shutdown(&self) {}
 
     /// Streams raw assistant text chunks to `chunk_tx` until completion, cancellation,
     /// or transport error.

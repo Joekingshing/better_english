@@ -76,6 +76,10 @@ impl CoachEngine {
             return;
         }
 
+        if _bypass_cache {
+            provider.reset_circuit_breaker();
+        }
+
         let started = Instant::now();
         let max_attempts: usize = if provider.supports_blank_json_retry() {
             2

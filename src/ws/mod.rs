@@ -4,6 +4,7 @@ use crate::assets::{DAEMON_VERSION, MIN_HERDR_VERSION, PROTOCOL_VERSION};
 use crate::config::coach_config::{load_coach_config, ResolvedBackend};
 use crate::config::state::{PersistedState, UiState};
 use crate::engine::CoachEngine;
+use crate::provider::acp::{AcpHealth, AntigravityAcpAdapter};
 use crate::provider::openai_compat::OpenAiCompatAdapter;
 use crate::provider::CoachProvider;
 use crate::ws::protocol::{
@@ -50,6 +51,7 @@ struct SharedHub {
     state: Mutex<PersistedState>,
     status: Mutex<DaemonStatus>,
     engine: Arc<CoachEngine>,
+    acp_adapter: Option<Arc<AntigravityAcpAdapter>>,
     broadcast_tx: broadcast::Sender<ServerFrame>,
     active_clients: AtomicUsize,
     activity_gen: AtomicU64,
@@ -60,8 +62,29 @@ impl SharedHub {
     fn new(config: &WsServerConfig) -> Self {
         let persisted = PersistedState::load(&config.coach_home);
         let loaded = load_coach_config(&config.coach_home);
+        let mut acp_adapter: Option<Arc<AntigravityAcpAdapter>> = None;
 
         let (engine, status) = match loaded.backend {
+            ResolvedBackend::AntigravityAcp(acp_cfg) => {
+                let backend = acp_cfg.name.clone();
+                let model = acp_cfg.model.clone();
+                let adapter = Arc::new(AntigravityAcpAdapter::new(acp_cfg));
+                acp_adapter = Some(Arc::clone(&adapter));
+                let provider: Arc<dyn CoachProvider> = adapter;
+                (
+                    Arc::new(CoachEngine::with_provider(provider)),
+                    DaemonStatus {
+                        health: DaemonHealth::Warming,
+                        backend,
+                        model,
+                        lookup_paused: persisted.lookup_paused,
+                        lookup_suppressed_until_ms: None,
+                        config_warning: loaded.config_warning,
+                        badges: Vec::new(),
+                        detail: Some("Warming up Coach Backend...".to_string()),
+                    },
+                )
+            }
             ResolvedBackend::OpenAiCompat(oai_cfg) => {
                 let backend = oai_cfg.name.clone();
                 let model = oai_cfg.model.clone();
@@ -154,10 +177,39 @@ impl SharedHub {
             state: Mutex::new(persisted),
             status: Mutex::new(status),
             engine,
+            acp_adapter,
             broadcast_tx,
             active_clients: AtomicUsize::new(0),
             activity_gen: AtomicU64::new(0),
             idle_notify: Notify::new(),
+        }
+    }
+
+    fn apply_acp_health(&self, acp_health: AcpHealth) {
+        let updated = {
+            let mut status = self.status.lock().expect("status lock poisoned");
+            match acp_health {
+                AcpHealth::Warming => {
+                    status.health = DaemonHealth::Warming;
+                    status.detail = Some("Warming up Coach Backend...".to_string());
+                }
+                AcpHealth::Ready => {
+                    status.health = DaemonHealth::Ready;
+                    status.detail = None;
+                }
+                AcpHealth::Error(msg) => {
+                    status.health = DaemonHealth::Error;
+                    status.detail = Some(msg);
+                }
+            }
+            status.clone()
+        };
+        let _ = self.broadcast_tx.send(ServerFrame::from_status(&updated));
+    }
+
+    async fn shutdown(&self) {
+        if let Some(ref adapter) = self.acp_adapter {
+            adapter.shutdown().await;
         }
     }
 
@@ -213,6 +265,16 @@ impl Drop for ActiveClientGuard {
     }
 }
 
+struct AbortOnDrop(Vec<JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 impl RunningWsServer {
     pub async fn start(config: WsServerConfig) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -221,7 +283,24 @@ impl RunningWsServer {
         let idle_grace = config.idle_grace;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+        let mut background_tasks = Vec::new();
+        if let Some(adapter) = hub.acp_adapter.clone() {
+            let watch_hub = Arc::clone(&hub);
+            let mut health_rx = adapter.subscribe_health();
+            background_tasks.push(tokio::spawn(async move {
+                while health_rx.changed().await.is_ok() {
+                    let latest = health_rx.borrow().clone();
+                    watch_hub.apply_acp_health(latest);
+                }
+            }));
+
+            background_tasks.push(tokio::spawn(async move {
+                let _ = adapter.warmup().await;
+            }));
+        }
+
         let handle = tokio::spawn(async move {
+            let _bg_guard = AbortOnDrop(background_tasks);
             let mut armed_gen = hub.activity_gen.load(Ordering::SeqCst);
             let mut idle_deadline: Option<Instant> = Some(Instant::now() + idle_grace);
 
@@ -276,6 +355,7 @@ impl RunningWsServer {
                 }
             }
 
+            hub.shutdown().await;
             Ok(())
         });
 
