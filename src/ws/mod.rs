@@ -1,9 +1,14 @@
 pub mod protocol;
 
 use crate::assets::{DAEMON_VERSION, MIN_HERDR_VERSION, PROTOCOL_VERSION};
+use crate::config::coach_config::{load_coach_config, ResolvedBackend};
 use crate::config::state::{PersistedState, UiState};
+use crate::engine::CoachEngine;
+use crate::provider::openai_compat::OpenAiCompatAdapter;
+use crate::provider::CoachProvider;
 use crate::ws::protocol::{
-    constant_time_eq, AuthErrorCode, ClientFrame, DaemonHealth, DaemonStatus, ServerFrame,
+    constant_time_eq, AuthErrorCode, ClientFrame, DaemonHealth, DaemonStatus, RequestLane,
+    ServerFrame,
 };
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
@@ -13,12 +18,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{header, StatusCode};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_IDLE_GRACE: Duration = Duration::from_secs(45);
@@ -43,6 +49,7 @@ struct SharedHub {
     auth_timeout: Duration,
     state: Mutex<PersistedState>,
     status: Mutex<DaemonStatus>,
+    engine: Arc<CoachEngine>,
     broadcast_tx: broadcast::Sender<ServerFrame>,
     active_clients: AtomicUsize,
     activity_gen: AtomicU64,
@@ -52,16 +59,93 @@ struct SharedHub {
 impl SharedHub {
     fn new(config: &WsServerConfig) -> Self {
         let persisted = PersistedState::load(&config.coach_home);
-        let status = DaemonStatus {
-            health: DaemonHealth::Ready,
-            backend: "walking-skeleton".to_string(),
-            model: String::new(),
-            lookup_paused: persisted.lookup_paused,
-            lookup_suppressed_until_ms: None,
-            config_warning: None,
-            badges: Vec::new(),
-            detail: Some("Companion Daemon connected".to_string()),
+        let loaded = load_coach_config(&config.coach_home);
+
+        let (engine, status) = match loaded.backend {
+            ResolvedBackend::OpenAiCompat(oai_cfg) => {
+                let backend = oai_cfg.name.clone();
+                let model = oai_cfg.model.clone();
+                let missing_env = oai_cfg.api_key_env.as_deref().and_then(|env_name| {
+                    match std::env::var(env_name) {
+                        Ok(val) if !val.trim().is_empty() => None,
+                        _ => Some(env_name.to_string()),
+                    }
+                });
+
+                match OpenAiCompatAdapter::new(oai_cfg) {
+                    Ok(adapter) => {
+                        let provider: Arc<dyn CoachProvider> = Arc::new(adapter);
+                        let (health, detail) = match missing_env {
+                            Some(env_name) => (
+                                DaemonHealth::Error,
+                                Some(format!("Missing {env_name}")),
+                            ),
+                            None => (DaemonHealth::Ready, None),
+                        };
+                        (
+                            Arc::new(CoachEngine::with_provider(provider)),
+                            DaemonStatus {
+                                health,
+                                backend,
+                                model,
+                                lookup_paused: persisted.lookup_paused,
+                                lookup_suppressed_until_ms: None,
+                                config_warning: loaded.config_warning,
+                                badges: Vec::new(),
+                                detail,
+                            },
+                        )
+                    }
+                    Err(err) => (
+                        Arc::new(CoachEngine::unconfigured(err.message.clone(), err.hint)),
+                        DaemonStatus {
+                            health: DaemonHealth::Error,
+                            backend,
+                            model,
+                            lookup_paused: persisted.lookup_paused,
+                            lookup_suppressed_until_ms: None,
+                            config_warning: loaded.config_warning,
+                            badges: Vec::new(),
+                            detail: Some(err.message),
+                        },
+                    ),
+                }
+            }
+            ResolvedBackend::Unconfigured {
+                backend,
+                model,
+                reason,
+                hint,
+                is_default_auto,
+            } => {
+                let health = if loaded.config_warning.is_some() {
+                    DaemonHealth::Warning
+                } else if is_default_auto {
+                    DaemonHealth::Ready
+                } else {
+                    DaemonHealth::Error
+                };
+                let detail = if is_default_auto {
+                    Some("Companion Daemon connected".to_string())
+                } else {
+                    Some(reason.clone())
+                };
+                (
+                    Arc::new(CoachEngine::unconfigured(reason, hint)),
+                    DaemonStatus {
+                        health,
+                        backend,
+                        model,
+                        lookup_paused: persisted.lookup_paused,
+                        lookup_suppressed_until_ms: None,
+                        config_warning: loaded.config_warning,
+                        badges: Vec::new(),
+                        detail,
+                    },
+                )
+            }
         };
+
         let (broadcast_tx, _) = broadcast::channel(64);
         Self {
             token: config.token.clone(),
@@ -69,6 +153,7 @@ impl SharedHub {
             auth_timeout: config.auth_timeout,
             state: Mutex::new(persisted),
             status: Mutex::new(status),
+            engine,
             broadcast_tx,
             active_clients: AtomicUsize::new(0),
             activity_gen: AtomicU64::new(0),
@@ -202,6 +287,11 @@ impl RunningWsServer {
     }
 }
 
+struct ActiveLane {
+    request_id: u64,
+    cancel: CancellationToken,
+}
+
 async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
     let ws_stream = match tokio_tungstenite::accept_hdr_async(
         stream,
@@ -330,6 +420,9 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
         return;
     }
 
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<ServerFrame>(128);
+    let mut active_coach: Option<ActiveLane> = None;
+
     loop {
         tokio::select! {
             incoming = source.next() => {
@@ -339,6 +432,56 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
                             match frame {
                                 ClientFrame::StateUpdate { lookup_paused, expanded_height_px } => {
                                     let _ = hub.apply_state_update(lookup_paused, expanded_height_px);
+                                }
+                                ClientFrame::CoachRequest { request_id, draft, bypass_cache } => {
+                                    // Latest-wins implicit cancellation on the coach lane.
+                                    if let Some(prev) = active_coach.take() {
+                                        prev.cancel.cancel();
+                                    }
+                                    let cancel = CancellationToken::new();
+                                    active_coach = Some(ActiveLane {
+                                        request_id,
+                                        cancel: cancel.clone(),
+                                    });
+                                    let engine = Arc::clone(&hub.engine);
+                                    let tx = outbound_tx.clone();
+                                    tokio::spawn(async move {
+                                        engine
+                                            .coach_prompt(request_id, &draft, bypass_cache, tx, cancel)
+                                            .await;
+                                    });
+                                }
+                                ClientFrame::RequestCancel { lane, request_id } => {
+                                    match lane {
+                                        RequestLane::Coach => {
+                                            if let Some(active) = active_coach.as_ref() {
+                                                if active.request_id == request_id {
+                                                    active.cancel.cancel();
+                                                    active_coach = None;
+                                                }
+                                            }
+                                            if send_frame(
+                                                &mut sink,
+                                                &ServerFrame::RequestCancelled { lane, request_id },
+                                            )
+                                            .await
+                                            .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        RequestLane::Lookup => {
+                                            if send_frame(
+                                                &mut sink,
+                                                &ServerFrame::RequestCancelled { lane, request_id },
+                                            )
+                                            .await
+                                            .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
                                 }
                                 ClientFrame::Auth { .. } => {}
                             }
@@ -352,6 +495,32 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     Some(Ok(_)) => {}
+                }
+            }
+            outgoing = outbound_rx.recv() => {
+                if let Some(frame) = outgoing {
+                    // Drop any stale frames from superseded/cancelled coach requests.
+                    if let Some(frame_req_id) = coach_frame_request_id(&frame) {
+                        let is_active = active_coach
+                            .as_ref()
+                            .is_some_and(|lane| lane.request_id == frame_req_id);
+                        if !is_active {
+                            continue;
+                        }
+                        if matches!(
+                            frame,
+                            ServerFrame::CoachDone { .. }
+                                | ServerFrame::RequestError {
+                                    lane: RequestLane::Coach,
+                                    ..
+                                }
+                        ) {
+                            active_coach = None;
+                        }
+                    }
+                    if send_frame(&mut sink, &frame).await.is_err() {
+                        break;
+                    }
                 }
             }
             broadcast = broadcast_rx.recv() => {
@@ -371,6 +540,26 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
                 }
             }
         }
+    }
+
+    if let Some(prev) = active_coach.take() {
+        prev.cancel.cancel();
+    }
+}
+
+fn coach_frame_request_id(frame: &ServerFrame) -> Option<u64> {
+    match frame {
+        ServerFrame::CoachStatus { request_id, .. }
+        | ServerFrame::CoachRewriteDelta { request_id, .. }
+        | ServerFrame::CoachChip { request_id, .. }
+        | ServerFrame::CoachNote { request_id, .. }
+        | ServerFrame::CoachDone { request_id, .. } => Some(*request_id),
+        ServerFrame::RequestError {
+            lane: RequestLane::Coach,
+            request_id,
+            ..
+        } => Some(*request_id),
+        _ => None,
     }
 }
 

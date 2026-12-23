@@ -4,26 +4,47 @@ import {
   type HostTimer,
   type HostWebSocket,
   type InstallBins,
+  type PaneSummary,
 } from "../../shared/herdr-host";
 import {
   BLOCK_ID,
+  CLIPBOARD_RESTORE_MS,
   DEFAULT_EXPANDED_PX,
+  DOUBLE_ENTER_MS,
+  FOCUS_HANDOFF_MS,
   MIN_EXPANDED_PX,
   MIN_HERDR_VERSION,
+  PASTE_GAP_MS,
   PROTOCOL_VERSION,
   RAIL_PX,
   isVersionOlder,
   type ClientFrame,
+  type CoachChip,
+  type CoachStatus,
   type DaemonHealth,
   type EnsureOutput,
+  type ErrorClass,
+  type RewriteSegment,
   type ServerFrame,
+  type TimingMs,
 } from "../../shared/protocol";
 
 export interface ComposerCallbacks {
   onFocusInput?: () => void;
   onBlurInput?: () => void;
+  onSetInputValue?: (value: string) => void;
   onFocusTargetPane?: () => void;
 }
+
+export interface TargetPane {
+  pane: string | null;
+  terminal: string;
+  space: string;
+  tab: string;
+  label: string;
+}
+
+export type CoachPhase = "idle" | "loading" | "streaming" | "ready" | "error";
 
 export interface ComposerSnapshot {
   health: DaemonHealth;
@@ -39,6 +60,28 @@ export interface ComposerSnapshot {
   collapsed: boolean;
   inputFocused: boolean;
   hotkeyHint: string;
+  sendRawHint: string;
+  targetLabel: string | null;
+  draft: string;
+  coachPhase: CoachPhase;
+  coachStatus: CoachStatus | null;
+  coachFresh: boolean;
+  coachStale: boolean;
+  hasRewrite: boolean;
+  enterArmed: boolean;
+  previewRewrite: string;
+  finalRewrite: string;
+  rewriteSegments: RewriteSegment[];
+  chips: CoachChip[];
+  notes: string[];
+  tokenWarnings: string[];
+  coachError: string | null;
+  coachErrorHint: string | null;
+  coachErrorClass: ErrorClass | null;
+  coachTiming: TimingMs | null;
+  coachCached: boolean;
+  primaryLabel: string;
+  primaryHint: string;
 }
 
 interface LayoutNodeLike {
@@ -69,6 +112,39 @@ function decodeWsMessage(raw: string | Uint8Array): string {
   return out;
 }
 
+/**
+ * Strips ESC (`\x1b`) and C0 control bytes (other than `\n` and `\t`) and
+ * normalizes `\r\n` / `\r` -> `\n` prior to stock-Herdr PTY bracketed paste.
+ */
+export function sanitizeForPtyInjection(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+}
+
+function formatTargetLabel(pane: PaneSummary | undefined, terminal: string): string {
+  const genericKeys = new Set(["program", "shell", "agent"]);
+  const app = pane?.app?.trim() || "";
+  const progKey = pane?.program?.key?.trim() || "";
+  const progName = pane?.program?.name?.trim() || "";
+  const paneName = pane?.name?.trim() || "";
+  const title = pane?.title?.trim() || "";
+
+  let base = app;
+  if (!base && progKey && !genericKeys.has(progKey)) {
+    base = progKey;
+  }
+  if (!base) {
+    base = progName || paneName || title || terminal;
+  }
+
+  let label = base;
+  if (paneName && paneName.toLowerCase() !== base.toLowerCase()) {
+    label = `${base} · ${paneName}`;
+  }
+  return label.length > 28 ? `${label.slice(0, 27)}…` : label;
+}
+
 export class CoachComposerController {
   private readonly host: HerdrHost;
   private readonly bins: InstallBins;
@@ -95,8 +171,32 @@ export class CoachComposerController {
   private inputFocused = false;
   private toggleArmedCollapse = false;
 
+  private lastTarget: TargetPane | null = null;
+
+  private draft = "";
+  private nextReqId = 1;
+  private activeCoachReqId = 0;
+  private coachForDraft = "";
+  private dirtyAfterApply = false;
+  private coachPhase: CoachPhase = "idle";
+  private coachStatus: CoachStatus | null = null;
+  private coachPreview = "";
+  private coachFinalRewrite = "";
+  private coachSegments: RewriteSegment[] = [];
+  private coachChips: CoachChip[] = [];
+  private coachNotes: string[] = [];
+  private coachWarnings: string[] = [];
+  private coachError: string | null = null;
+  private coachErrorHint: string | null = null;
+  private coachErrorClass: ErrorClass | null = null;
+  private coachTiming: TimingMs | null = null;
+  private coachCached = false;
+
+  private enterArmedUntil = 0;
+  private enterArmTimer: HostTimer | null = null;
   private focusTimer: HostTimer | null = null;
   private selfHealTimer: HostTimer | null = null;
+  private injectTimers: HostTimer[] = [];
 
   constructor(
     host: HerdrHost,
@@ -111,6 +211,7 @@ export class CoachComposerController {
   init(): void {
     if (this.host.checking()) return;
 
+    this.syncFocusedTarget();
     this.checkHerdrVersion(MIN_HERDR_VERSION);
     this.listenCommands();
     this.host.spawn(() => this.bootDaemon());
@@ -131,11 +232,48 @@ export class CoachComposerController {
     }
   }
 
+  /**
+   * Pure target-pane reader: safe to call from `render()` (never calls notifyRender or WS).
+   */
+  syncFocusedTarget(): void {
+    const f = this.host.focused();
+    if (!f?.terminal) return;
+    const allPanes = this.host.panes();
+    const match = allPanes.find(
+      (p) => (f.pane !== null && p.pane === f.pane) || p.terminal === f.terminal,
+    );
+    const label = formatTargetLabel(match, f.terminal);
+    this.lastTarget = {
+      pane: f.pane,
+      terminal: f.terminal,
+      space: f.space,
+      tab: f.tab,
+      label,
+    };
+  }
+
   setInputFocused(focused: boolean): void {
     this.inputFocused = focused;
     if (focused) {
       this.toggleArmedCollapse = false;
+    } else {
+      this.disarmDoubleEnter();
     }
+  }
+
+  onDraftChanged(nextDraft: string): void {
+    if (nextDraft === this.draft) return;
+    this.draft = nextDraft;
+    this.dirtyAfterApply = false;
+    this.disarmDoubleEnter();
+
+    if (this.coachPhase === "loading" || this.coachPhase === "streaming") {
+      this.cancelCoachingInternal();
+    } else if (!nextDraft.trim() && this.coachPhase !== "idle") {
+      this.resetCoachingState();
+    }
+
+    this.host.notifyRender();
   }
 
   onBlockResized(width: number, height: number): void {
@@ -172,7 +310,6 @@ export class CoachComposerController {
         this.toggleLookupPaused();
         break;
       case "switch-backend":
-        // Full backend switcher lands in Ticket #21.
         this.detail = "Switch Coach Backend via `herdr-coach use <name>`";
         this.host.notifyRender();
         break;
@@ -187,6 +324,7 @@ export class CoachComposerController {
       this.expand();
     } else if (!this.inputFocused && !this.toggleArmedCollapse) {
       this.toggleArmedCollapse = true;
+      this.syncFocusedTarget();
       this.callbacks.onFocusInput?.();
       this.host.notifyRender();
     } else {
@@ -196,6 +334,7 @@ export class CoachComposerController {
 
   expand(): void {
     this.toggleArmedCollapse = false;
+    this.syncFocusedTarget();
     const targetPx = Math.max(
       MIN_EXPANDED_PX,
       this.rememberedExpandedPx || DEFAULT_EXPANDED_PX,
@@ -215,6 +354,7 @@ export class CoachComposerController {
 
   collapse(): void {
     this.toggleArmedCollapse = false;
+    this.disarmDoubleEnter();
     const curPx = this.currentBlockPx();
     if (curPx > RAIL_PX + 20) {
       this.rememberedExpandedPx = Math.max(MIN_EXPANDED_PX, Math.round(curPx));
@@ -222,7 +362,7 @@ export class CoachComposerController {
     this.callbacks.onBlurInput?.();
     this.host.run("layout.resize", { id: BLOCK_ID, px: RAIL_PX });
     this.blockHeight = RAIL_PX;
-    this.callbacks.onFocusTargetPane?.();
+    this.focusTargetPane();
     this.host.notifyRender();
   }
 
@@ -233,6 +373,153 @@ export class CoachComposerController {
       lookup_paused: this.lookupPaused,
     });
     this.host.notifyRender();
+  }
+
+  /**
+   * Plain `Enter` inside `CoachComposer > Input`:
+   * - Uncoached / dirty draft -> Beat 1 (request coaching)
+   * - Fresh result ready -> Beat 2 (`↵↵` within 600ms armed window to send)
+   */
+  handleEnter(): void {
+    if (!this.draft.trim()) return;
+    if (this.coachPhase === "loading" || this.coachPhase === "streaming") return;
+
+    if (this.isCoachFresh()) {
+      if (this.isEnterArmed()) {
+        this.disarmDoubleEnter();
+        const toSend =
+          this.coachStatus === "natural"
+            ? this.draft
+            : this.coachFinalRewrite || this.draft;
+        this.injectIntoTerminal(toSend);
+      } else {
+        this.disarmDoubleEnter();
+        this.enterArmedUntil = this.host.now() + DOUBLE_ENTER_MS;
+        this.enterArmTimer = this.host.scheduleAfter(DOUBLE_ENTER_MS, () => {
+          this.enterArmTimer = null;
+          this.enterArmedUntil = 0;
+          this.host.notifyRender();
+        });
+        this.host.notifyRender();
+      }
+      return;
+    }
+
+    this.disarmDoubleEnter();
+    this.requestCoaching(false);
+  }
+
+  /**
+   * Primary footer button click: single-click sends immediately when fresh, or
+   * starts coaching when uncoached/dirty.
+   */
+  handlePrimaryAction(): void {
+    if (!this.draft.trim()) return;
+    if (this.coachPhase === "loading" || this.coachPhase === "streaming") return;
+    this.disarmDoubleEnter();
+
+    if (this.isCoachFresh()) {
+      const toSend =
+        this.coachStatus === "natural"
+          ? this.draft
+          : this.coachFinalRewrite || this.draft;
+      this.injectIntoTerminal(toSend);
+      return;
+    }
+    this.requestCoaching(false);
+  }
+
+  /**
+   * `Cmd+Enter` (macOS) / `Ctrl+Enter` (Windows & Linux) or `Send Raw` footer button:
+   * Always sends the original Prompt Draft directly, even on backend error or while streaming.
+   */
+  handleSendRaw(): void {
+    if (!this.draft.trim()) return;
+    this.disarmDoubleEnter();
+    if (this.coachPhase === "loading" || this.coachPhase === "streaming") {
+      this.cancelCoachingInternal();
+    }
+    this.injectIntoTerminal(this.draft);
+  }
+
+  /**
+   * `Tab` inside `CoachHasRewrite > Input` or `Apply to Edit` footer button:
+   * Copies `final_rewrite` into TextareaState, marks draft dirty (resets Enter to Beat 1),
+   * and focuses textarea.
+   */
+  handleApplyToEdit(): void {
+    if (!this.hasReadyRewrite()) return;
+    this.disarmDoubleEnter();
+    const rewrite = this.coachFinalRewrite;
+    this.draft = rewrite;
+    this.dirtyAfterApply = true;
+    this.callbacks.onSetInputValue?.(rewrite);
+    this.callbacks.onFocusInput?.();
+    this.host.notifyRender();
+  }
+
+  /**
+   * `Esc` inside `CoachComposer`:
+   * - If coaching in-flight: cancels request, keeping draft intact.
+   * - Otherwise: blurs input and returns focus to target terminal pane, keeping draft intact
+   *   and never auto-collapsing the block.
+   */
+  handleEscape(): void {
+    this.disarmDoubleEnter();
+    if (this.cancelCoaching()) {
+      return;
+    }
+    this.callbacks.onBlurInput?.();
+    this.focusTargetPane();
+    this.host.notifyRender();
+  }
+
+  requestCoaching(bypassCache = false): void {
+    if (!this.draft.trim()) return;
+    this.disarmDoubleEnter();
+
+    if (!this.wsAuthed) {
+      this.coachPhase = "error";
+      this.coachError = "Companion Daemon not connected.";
+      this.coachErrorHint = "Click the status dot to reconnect, or press Send Raw.";
+      this.coachErrorClass = "transient_or_process_error";
+      this.host.notifyRender();
+      return;
+    }
+
+    const reqId = this.nextReqId++;
+    this.activeCoachReqId = reqId;
+    this.coachForDraft = this.draft;
+    this.dirtyAfterApply = false;
+    this.coachPhase = "loading";
+    this.coachStatus = null;
+    this.coachPreview = "";
+    this.coachFinalRewrite = "";
+    this.coachSegments = [];
+    this.coachChips = [];
+    this.coachNotes = [];
+    this.coachWarnings = [];
+    this.coachError = null;
+    this.coachErrorHint = null;
+    this.coachErrorClass = null;
+    this.coachTiming = null;
+    this.coachCached = false;
+    this.host.notifyRender();
+
+    this.sendFrame({
+      type: "coach.request",
+      request_id: reqId,
+      draft: this.draft,
+      bypass_cache: bypassCache,
+    });
+  }
+
+  cancelCoaching(): boolean {
+    if (this.cancelCoachingInternal()) {
+      this.host.notifyRender();
+      return true;
+    }
+    return false;
   }
 
   triggerReconnect(): void {
@@ -312,7 +599,26 @@ export class CoachComposerController {
     if (this.herdrVersionBadge && !badges.includes(this.herdrVersionBadge)) {
       badges.push(this.herdrVersionBadge);
     }
-    const hotkeyHint = this.host.platform() === "macos" ? "⌘J" : "Ctrl+Shift+J";
+    const isMac = this.host.platform() === "macos";
+    const hotkeyHint = isMac ? "⌘J" : "Ctrl+Shift+J";
+    const sendRawHint = isMac ? "⌘↵" : "Ctrl+↵";
+    const fresh = this.isCoachFresh();
+    const stale =
+      this.coachPhase === "ready" && !fresh && this.draft.trim().length > 0;
+    const hasRewrite = this.hasReadyRewrite();
+    const armed = this.isEnterArmed();
+
+    let primaryLabel = "Coach";
+    let primaryHint = "↵";
+    if (armed) {
+      primaryLabel = "Press Enter again to send";
+      primaryHint = "↵";
+    } else if (fresh) {
+      primaryLabel =
+        this.coachStatus === "natural" ? "Send Natural" : "Accept & Send";
+      primaryHint = "↵↵";
+    }
+
     return {
       health: this.health,
       connected: this.wsAuthed,
@@ -327,7 +633,167 @@ export class CoachComposerController {
       collapsed: this.blockHeight <= RAIL_PX + 12,
       inputFocused: this.inputFocused,
       hotkeyHint,
+      sendRawHint,
+      targetLabel: this.lastTarget?.label ?? null,
+      draft: this.draft,
+      coachPhase: this.coachPhase,
+      coachStatus: this.coachStatus,
+      coachFresh: fresh,
+      coachStale: stale,
+      hasRewrite,
+      enterArmed: armed,
+      previewRewrite: this.coachPreview,
+      finalRewrite: this.coachFinalRewrite,
+      rewriteSegments: this.coachSegments,
+      chips: this.coachChips,
+      notes: this.coachNotes,
+      tokenWarnings: this.coachWarnings,
+      coachError: this.coachError,
+      coachErrorHint: this.coachErrorHint,
+      coachErrorClass: this.coachErrorClass,
+      coachTiming: this.coachTiming,
+      coachCached: this.coachCached,
+      primaryLabel,
+      primaryHint,
     };
+  }
+
+  private isCoachFresh(): boolean {
+    return (
+      this.coachPhase === "ready" &&
+      !this.dirtyAfterApply &&
+      this.coachForDraft === this.draft &&
+      this.draft.trim().length > 0
+    );
+  }
+
+  private hasReadyRewrite(): boolean {
+    return (
+      this.isCoachFresh() &&
+      this.coachStatus === "rewrite" &&
+      this.coachFinalRewrite.length > 0
+    );
+  }
+
+  private isEnterArmed(): boolean {
+    return this.enterArmedUntil > this.host.now() && this.isCoachFresh();
+  }
+
+  private disarmDoubleEnter(): void {
+    this.enterArmedUntil = 0;
+    if (this.enterArmTimer) {
+      this.enterArmTimer.cancel();
+      this.enterArmTimer = null;
+    }
+  }
+
+  private cancelCoachingInternal(): boolean {
+    if (this.coachPhase !== "loading" && this.coachPhase !== "streaming") {
+      return false;
+    }
+    const reqId = this.activeCoachReqId;
+    this.activeCoachReqId = 0;
+    this.coachPhase = "idle";
+    if (reqId > 0) {
+      this.sendFrame({
+        type: "request.cancel",
+        lane: "coach",
+        request_id: reqId,
+      });
+    }
+    return true;
+  }
+
+  private resetCoachingState(): void {
+    this.activeCoachReqId = 0;
+    this.coachForDraft = "";
+    this.dirtyAfterApply = false;
+    this.coachPhase = "idle";
+    this.coachStatus = null;
+    this.coachPreview = "";
+    this.coachFinalRewrite = "";
+    this.coachSegments = [];
+    this.coachChips = [];
+    this.coachNotes = [];
+    this.coachWarnings = [];
+    this.coachError = null;
+    this.coachErrorHint = null;
+    this.coachErrorClass = null;
+    this.coachTiming = null;
+    this.coachCached = false;
+  }
+
+  private focusTargetPane(): void {
+    if (this.lastTarget?.pane) {
+      this.host.run("pane.focus", { pane: this.lastTarget.pane });
+    } else if (this.lastTarget?.terminal) {
+      this.host.run("pane.focus", { terminal: this.lastTarget.terminal });
+    } else {
+      this.callbacks.onFocusTargetPane?.();
+    }
+  }
+
+  private injectIntoTerminal(rawText: string): void {
+    const target = this.lastTarget;
+    if (!target?.terminal) {
+      this.host.notifyToast({
+        title: "Prompt Coach",
+        body: "Focus a terminal pane first so Prompt Coach knows which Coding Agent to send to.",
+        level: "warning",
+        timeout: 2500,
+      });
+      return;
+    }
+
+    const sanitized = sanitizeForPtyInjection(rawText);
+    if (!sanitized) return;
+
+    const prevClip = this.host.readClipboard();
+    this.host.writeClipboard(sanitized);
+
+    // Clear sent Prompt Draft & card while keeping the docked block expanded.
+    this.draft = "";
+    this.resetCoachingState();
+    this.callbacks.onSetInputValue?.("");
+    this.callbacks.onBlurInput?.();
+    this.focusTargetPane();
+    this.host.notifyRender();
+
+    // Stock-Herdr bracketed paste timing sequence:
+    // 35ms focus handoff -> terminal.paste -> 200ms PASTE_GAP -> enter -> 120ms clipboard restore
+    const terminalId = target.terminal;
+    const t1 = this.host.scheduleAfter(FOCUS_HANDOFF_MS, () => {
+      this.removeInjectTimer(t1);
+      if (this.closing) return;
+      this.host.run("terminal.paste");
+
+      const t2 = this.host.scheduleAfter(PASTE_GAP_MS, () => {
+        this.removeInjectTimer(t2);
+        if (this.closing) return;
+        this.host.run("terminal.send_key", {
+          keys: "enter",
+          terminal: terminalId,
+        });
+
+        const t3 = this.host.scheduleAfter(CLIPBOARD_RESTORE_MS, () => {
+          this.removeInjectTimer(t3);
+          if (this.closing) return;
+          if (prevClip !== undefined) {
+            this.host.writeClipboard(prevClip);
+          }
+        });
+        this.injectTimers.push(t3);
+      });
+      this.injectTimers.push(t2);
+    });
+    this.injectTimers.push(t1);
+  }
+
+  private removeInjectTimer(timer: HostTimer): void {
+    const idx = this.injectTimers.indexOf(timer);
+    if (idx !== -1) {
+      this.injectTimers.splice(idx, 1);
+    }
   }
 
   private currentBlockPx(): number {
@@ -436,6 +902,68 @@ export class CoachComposerController {
         this.applyStatus(frame);
         this.host.notifyRender();
         break;
+      case "coach.status":
+        if (frame.request_id !== this.activeCoachReqId) return;
+        this.coachStatus = frame.status;
+        this.coachPhase = "streaming";
+        this.host.notifyRender();
+        break;
+      case "coach.rewrite_delta":
+        if (frame.request_id !== this.activeCoachReqId) return;
+        this.coachPreview += frame.delta;
+        this.coachPhase = "streaming";
+        this.host.notifyRender();
+        break;
+      case "coach.chip":
+        if (frame.request_id !== this.activeCoachReqId) return;
+        this.coachChips = [...this.coachChips, { zh: frame.zh, en: frame.en }];
+        this.coachPhase = "streaming";
+        this.host.notifyRender();
+        break;
+      case "coach.note":
+        if (frame.request_id !== this.activeCoachReqId) return;
+        this.coachNotes = [...this.coachNotes, frame.text];
+        this.coachPhase = "streaming";
+        this.host.notifyRender();
+        break;
+      case "coach.done":
+        if (frame.request_id !== this.activeCoachReqId) return;
+        this.activeCoachReqId = 0;
+        this.coachPhase = "ready";
+        this.coachStatus = frame.status;
+        this.coachPreview = frame.preview_rewrite;
+        this.coachFinalRewrite = frame.final_rewrite;
+        this.coachSegments = [...frame.rewrite_segments];
+        this.coachChips = [...frame.chips];
+        this.coachNotes = [...frame.notes];
+        this.coachWarnings = [...frame.token_warnings];
+        this.coachTiming = frame.timing_ms;
+        this.coachCached = frame.cached;
+        this.host.notifyRender();
+        break;
+      case "request.cancelled":
+        if (
+          frame.lane === "coach" &&
+          frame.request_id === this.activeCoachReqId
+        ) {
+          this.activeCoachReqId = 0;
+          this.coachPhase = "idle";
+          this.host.notifyRender();
+        }
+        break;
+      case "request.error":
+        if (
+          frame.lane === "coach" &&
+          frame.request_id === this.activeCoachReqId
+        ) {
+          this.activeCoachReqId = 0;
+          this.coachPhase = "error";
+          this.coachError = frame.message;
+          this.coachErrorHint = frame.hint || null;
+          this.coachErrorClass = frame.error_class;
+          this.host.notifyRender();
+        }
+        break;
       default:
         break;
     }
@@ -470,6 +998,7 @@ export class CoachComposerController {
   }
 
   private cancelTimers(): void {
+    this.disarmDoubleEnter();
     if (this.focusTimer) {
       this.focusTimer.cancel();
       this.focusTimer = null;
@@ -478,5 +1007,9 @@ export class CoachComposerController {
       this.selfHealTimer.cancel();
       this.selfHealTimer = null;
     }
+    for (const t of this.injectTimers) {
+      t.cancel();
+    }
+    this.injectTimers = [];
   }
 }
