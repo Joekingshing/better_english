@@ -481,6 +481,17 @@ impl Drop for AbortOnDrop {
 
 impl RunningWsServer {
     pub async fn start(config: WsServerConfig) -> Result<Self> {
+        Self::start_with_update_check(config, false).await
+    }
+
+    pub async fn start_daemon(config: WsServerConfig) -> Result<Self> {
+        Self::start_with_update_check(config, true).await
+    }
+
+    async fn start_with_update_check(
+        config: WsServerConfig,
+        enable_update_check: bool,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
         let (raw_hub, initial_acp_health_rx) = SharedHub::new(&config);
@@ -497,16 +508,19 @@ impl RunningWsServer {
             initial_engine.warm_up().await;
         }));
 
-        // Passive daily (<= 1 / 24h) GitHub Releases check for update-available rail badge.
-        let update_hub = Arc::clone(&hub);
-        let update_coach_home = config.coach_home.clone();
-        background_tasks.push(tokio::spawn(async move {
-            if let Some(updated_state) =
-                check_latest_release_if_due(&update_coach_home, DAEMON_VERSION).await
-            {
-                update_hub.apply_update_check_result(updated_state);
-            }
-        }));
+        // Passive daily (<= 1 / 24h) GitHub Releases check for update-available rail badge
+        // (enabled in the real Companion Daemon; disabled in hermetic in-process WS tests).
+        if enable_update_check {
+            let update_hub = Arc::clone(&hub);
+            let update_coach_home = config.coach_home.clone();
+            background_tasks.push(tokio::spawn(async move {
+                if let Some(updated_state) =
+                    check_latest_release_if_due(&update_coach_home, DAEMON_VERSION).await
+                {
+                    update_hub.apply_update_check_result(updated_state);
+                }
+            }));
+        }
 
         // Start ~300 ms debounced config.toml / secrets.toml hot-reload watcher.
         let watcher_hub = Arc::clone(&hub);

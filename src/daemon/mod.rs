@@ -173,7 +173,7 @@ pub async fn run_daemon(
     idle_grace: Duration,
 ) -> Result<()> {
     let token = generate_token_hex()?;
-    let server = RunningWsServer::start(WsServerConfig {
+    let server = RunningWsServer::start_daemon(WsServerConfig {
         token: token.clone(),
         coach_home: coach_home.to_path_buf(),
         auth_timeout,

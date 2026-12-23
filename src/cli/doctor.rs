@@ -969,6 +969,7 @@ async fn run_live_probe(
         }
     };
 
+    let started = Instant::now();
     let req = CompletionRequest {
         task: CoachTask::SelectionLookup,
         system_prompt: SYSTEM_PROMPT_V1.to_string(),
@@ -977,9 +978,9 @@ async fn run_live_probe(
         max_tokens: 180,
         json_schema_name: "selection_lookup_v1",
         json_schema: selection_lookup_schema(),
+        total_deadline: Some(started + Duration::from_millis(loaded.timeouts.total_ms)),
     };
 
-    let started = Instant::now();
     let (chunk_tx, mut chunk_rx) = mpsc::channel::<String>(32);
     let cancel = CancellationToken::new();
 
