@@ -15,3 +15,7 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `doc
 ### Developer operations
 
 Building `herdr-coach`, running the sandboxed Herdr dev loop, verifying mods or `.d.ts` snapshots, and cutting releases: see `.agents/skills/herdr-coach-dev/SKILL.md`.
+
+### Technical specification
+
+Canonical build-ready v1 MVP technical specification: see `docs/spec/mvp.md`.
