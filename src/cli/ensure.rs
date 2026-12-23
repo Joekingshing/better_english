@@ -1,5 +1,7 @@
-use crate::config::resolve_coach_home;
+use crate::config::{resolve_app_home, resolve_coach_home};
 use crate::daemon::{default_auth_timeout, ensure_daemon, run_daemon};
+use crate::herdr::installer::auto_sync_layout_on_ensure;
+use crate::herdr::SystemHerdrAppRunner;
 use crate::ws::DEFAULT_IDLE_GRACE;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -11,6 +13,12 @@ pub fn cmd_ensure(idle_grace_ms: Option<u64>) -> Result<()> {
     let idle_grace = idle_grace_ms
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_IDLE_GRACE);
+
+    // Best-effort auto-sync of `main-coach` on Herdr upgrade (never blocks daemon boot).
+    if let Ok(app_home) = resolve_app_home() {
+        let runner = SystemHerdrAppRunner;
+        let _ = auto_sync_layout_on_ensure(&app_home, &coach_home, &runner);
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
