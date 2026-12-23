@@ -9,7 +9,7 @@ use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -45,6 +45,7 @@ struct SharedHub {
     status: Mutex<DaemonStatus>,
     broadcast_tx: broadcast::Sender<ServerFrame>,
     active_clients: AtomicUsize,
+    activity_gen: AtomicU64,
     idle_notify: Notify,
 }
 
@@ -70,6 +71,7 @@ impl SharedHub {
             status: Mutex::new(status),
             broadcast_tx,
             active_clients: AtomicUsize::new(0),
+            activity_gen: AtomicU64::new(0),
             idle_notify: Notify::new(),
         }
     }
@@ -112,6 +114,7 @@ struct ActiveClientGuard {
 impl ActiveClientGuard {
     fn enter(hub: Arc<SharedHub>) -> Self {
         hub.active_clients.fetch_add(1, Ordering::SeqCst);
+        hub.activity_gen.fetch_add(1, Ordering::SeqCst);
         hub.idle_notify.notify_one();
         Self { hub }
     }
@@ -120,6 +123,7 @@ impl ActiveClientGuard {
 impl Drop for ActiveClientGuard {
     fn drop(&mut self) {
         self.hub.active_clients.fetch_sub(1, Ordering::SeqCst);
+        self.hub.activity_gen.fetch_add(1, Ordering::SeqCst);
         self.hub.idle_notify.notify_one();
     }
 }
@@ -133,6 +137,7 @@ impl RunningWsServer {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let handle = tokio::spawn(async move {
+            let mut armed_gen = hub.activity_gen.load(Ordering::SeqCst);
             let mut idle_deadline: Option<Instant> = Some(Instant::now() + idle_grace);
 
             loop {
@@ -160,18 +165,23 @@ impl RunningWsServer {
                     }
                     _ = hub.idle_notify.notified() => {
                         if hub.active_clients.load(Ordering::SeqCst) == 0 {
-                            if idle_deadline.is_none() {
-                                idle_deadline = Some(Instant::now() + idle_grace);
-                            }
+                            armed_gen = hub.activity_gen.load(Ordering::SeqCst);
+                            idle_deadline = Some(Instant::now() + idle_grace);
                         } else {
                             idle_deadline = None;
                         }
                     }
                     _ = sleep_fut => {
                         if hub.active_clients.load(Ordering::SeqCst) == 0 {
-                            break;
+                            let cur_gen = hub.activity_gen.load(Ordering::SeqCst);
+                            if cur_gen == armed_gen {
+                                break;
+                            }
+                            armed_gen = cur_gen;
+                            idle_deadline = Some(Instant::now() + idle_grace);
+                        } else {
+                            idle_deadline = None;
                         }
-                        idle_deadline = None;
                     }
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {

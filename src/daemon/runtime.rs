@@ -141,7 +141,7 @@ fn apply_windows_user_only_acl(path: &Path) -> Result<()> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
         SetNamedSecurityInfoW, SE_FILE_OBJECT,
@@ -150,7 +150,6 @@ fn apply_windows_user_only_acl(path: &Path) -> Result<()> {
         GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     unsafe {
@@ -188,7 +187,7 @@ fn apply_windows_user_only_acl(path: &Path) -> Result<()> {
             ));
         }
 
-        let token_user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        let token_user = std::ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>());
         let mut sid_wide: *mut u16 = null_mut();
         if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wide) == 0 {
             return Err(anyhow!(
@@ -239,13 +238,13 @@ fn apply_windows_user_only_acl(path: &Path) -> Result<()> {
             .chain(std::iter::once(0))
             .collect();
         let status = SetNamedSecurityInfoW(
-            path_wide.as_ptr() as _,
+            path_wide.as_ptr(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             null_mut(),
             null_mut(),
-            dacl as _,
-            null() as _,
+            dacl.cast_const(),
+            null(),
         );
         LocalFree(sd);
 

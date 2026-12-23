@@ -268,6 +268,9 @@ describe("CoachComposerController (Seam 3: HerdrHost)", () => {
       code: "protocol_mismatch",
       message: "Protocol version mismatch; run herdr-coach sync",
     });
+    // Daemon immediately closes the socket after sending auth.error; the resulting
+    // read error must NOT clobber the protocol_mismatch sync hint.
+    host.lastWs!.failRead(new Error("socket closed by daemon"));
     await flushMicrotasks();
 
     let snap = controller.getSnapshot();

@@ -76,6 +76,7 @@ export class CoachComposerController {
 
   private ws: HostWebSocket | null = null;
   private wsAuthed = false;
+  private authRejected = false;
   private closing = false;
   private selfHealAttempted = false;
   private bootGeneration = 0;
@@ -243,6 +244,7 @@ export class CoachComposerController {
     if (this.closing) return;
 
     const gen = ++this.bootGeneration;
+    this.authRejected = false;
     this.health = "warming";
     this.detail = "Starting Companion Daemon…";
     this.host.notifyRender();
@@ -369,12 +371,20 @@ export class CoachComposerController {
           continue;
         }
         this.onServerFrame(frame);
+        if (this.authRejected) {
+          this.ws = null;
+          return;
+        }
       }
     } catch {
       if (this.closing || this.ws !== ws || gen !== this.bootGeneration) return;
       const wasAuthed = this.wsAuthed;
       this.ws = null;
       this.wsAuthed = false;
+
+      if (this.authRejected) {
+        return;
+      }
 
       if (wasAuthed && !this.selfHealAttempted) {
         this.selfHealAttempted = true;
@@ -413,6 +423,7 @@ export class CoachComposerController {
         break;
       case "auth.error":
         this.wsAuthed = false;
+        this.authRejected = true;
         this.selfHealAttempted = true;
         this.health = "error";
         this.detail =

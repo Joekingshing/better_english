@@ -252,3 +252,42 @@ async fn exits_cleanly_after_idle_grace_once_all_authenticated_clients_disconnec
         .expect("server task must not panic");
     assert!(result.is_ok(), "server must exit cleanly: {result:?}");
 }
+
+#[tokio::test]
+async fn brief_probe_connect_disconnect_refreshes_idle_grace_window() {
+    let dir = TempDir::new().unwrap();
+    let server = start_server(&dir, Duration::from_secs(5), Duration::from_millis(250)).await;
+    let url = format!("ws://{}", server.addr);
+
+    // Wait 180ms into the initial 250ms idle window (only ~70ms remaining).
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    // A brief probe client (like warm `herdr-coach ensure`) connects, authenticates,
+    // and disconnects immediately. This MUST refresh the full 250ms idle grace window.
+    let (mut probe, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let auth = serde_json::to_string(&ClientFrame::Auth {
+        token: test_token(),
+        protocol_version: PROTOCOL_VERSION,
+        client: "herdr-coach-ensure".into(),
+    })
+    .unwrap();
+    probe.send(Message::Text(auth.into())).await.unwrap();
+    let _ = probe.next().await.unwrap().unwrap();
+    probe.close(None).await.unwrap();
+    drop(probe);
+
+    // 140ms later: past the original 250ms boot deadline (180 + 140 = 320ms),
+    // but still well inside the refreshed 250ms window after probe disconnect.
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert!(
+        !server.handle.is_finished(),
+        "brief authenticated connect/disconnect must refresh idle grace instead of exiting on stale deadline"
+    );
+
+    // After the refreshed 250ms grace finishes, server exits cleanly.
+    let result = tokio::time::timeout(Duration::from_secs(2), server.handle)
+        .await
+        .expect("server must exit once refreshed idle grace elapses")
+        .expect("server task must not panic");
+    assert!(result.is_ok());
+}
