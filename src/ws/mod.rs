@@ -7,6 +7,7 @@ use crate::config::coach_config::{
 use crate::config::secrets::secrets_path;
 use crate::config::state::{PersistedState, UiState};
 use crate::config::watcher::{spawn_config_watcher, DEFAULT_RELOAD_DEBOUNCE};
+use crate::daemon::update_check::{check_latest_release_if_due, compute_lifecycle_badges};
 use crate::engine::lookup::LookupInput;
 use crate::engine::CoachEngine;
 use crate::provider::acp::AcpHealth;
@@ -83,6 +84,7 @@ fn build_status_from_loaded(
     built_health: DaemonHealth,
     built_detail: Option<String>,
     lookup_paused: bool,
+    badges: Vec<String>,
 ) -> DaemonStatus {
     let (health, detail) = if let Some(warn) = loaded.config_warning.as_ref() {
         (DaemonHealth::Warning, Some(warn.clone()))
@@ -96,7 +98,7 @@ fn build_status_from_loaded(
         lookup_paused,
         lookup_suppressed_until_ms: None,
         config_warning: loaded.config_warning.clone(),
-        badges: Vec::new(),
+        badges,
         detail,
         available_backends: loaded.available_backends.clone(),
         lookup_config: Some(loaded.lookup.clone()),
@@ -108,11 +110,13 @@ impl SharedHub {
         let persisted = PersistedState::load(&config.coach_home);
         let loaded = load_coach_config(&config.coach_home);
         let built = build_provider_for_backend(&config.coach_home, &loaded.backend);
+        let badges = compute_lifecycle_badges(&persisted, DAEMON_VERSION);
         let status = build_status_from_loaded(
             &loaded,
             built.health,
             built.detail,
             persisted.lookup_paused,
+            badges,
         );
         let secrets_bytes = read_secrets_bytes(&config.coach_home);
 
@@ -188,9 +192,38 @@ impl SharedHub {
     }
 
     fn snapshot(&self) -> (UiState, DaemonStatus) {
-        let state = self.state.lock().expect("state lock poisoned");
-        let status = self.status.lock().expect("status lock poisoned");
+        let disk = PersistedState::load(&self.coach_home);
+        let mut state = self.state.lock().expect("state lock poisoned");
+        state.synced_herdr_version = disk.synced_herdr_version;
+        state.main_coach_hash = disk.main_coach_hash;
+        state.sync_needed = disk.sync_needed;
+        if disk.last_update_check_at.is_some() {
+            state.last_update_check_at = disk.last_update_check_at;
+        }
+        state.available_update_version = disk.available_update_version;
+        let badges = compute_lifecycle_badges(&state, DAEMON_VERSION);
+        let mut status = self.status.lock().expect("status lock poisoned");
+        status.badges = badges;
         (UiState::from(&*state), status.clone())
+    }
+
+    fn apply_update_check_result(&self, updated: PersistedState) {
+        let broadcast_frame = {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            state.last_update_check_at = updated.last_update_check_at;
+            state.available_update_version = updated.available_update_version;
+            let new_badges = compute_lifecycle_badges(&state, DAEMON_VERSION);
+            let mut status = self.status.lock().expect("status lock poisoned");
+            if status.badges != new_badges {
+                status.badges = new_badges;
+                Some(ServerFrame::from_status(&status))
+            } else {
+                None
+            }
+        };
+        if let Some(frame) = broadcast_frame {
+            let _ = self.broadcast_tx.send(frame);
+        }
     }
 
     fn apply_state_update(
@@ -202,15 +235,13 @@ impl SharedHub {
             let mut state = self.state.lock().expect("state lock poisoned");
             // Preserve externally-written metadata fields (e.g. from `sync`/`ensure`) on disk.
             let disk = PersistedState::load(&self.coach_home);
-            if disk.synced_herdr_version.is_some() {
-                state.synced_herdr_version = disk.synced_herdr_version;
-            }
-            if disk.main_coach_hash.is_some() {
-                state.main_coach_hash = disk.main_coach_hash;
-            }
+            state.synced_herdr_version = disk.synced_herdr_version;
+            state.main_coach_hash = disk.main_coach_hash;
+            state.sync_needed = disk.sync_needed;
             if disk.last_update_check_at.is_some() {
                 state.last_update_check_at = disk.last_update_check_at;
             }
+            state.available_update_version = disk.available_update_version;
             if let Some(paused) = lookup_paused {
                 state.lookup_paused = paused;
             }
@@ -219,8 +250,10 @@ impl SharedHub {
             }
             let _ = state.save(&self.coach_home);
 
+            let badges = compute_lifecycle_badges(&state, DAEMON_VERSION);
             let mut status = self.status.lock().expect("status lock poisoned");
             status.lookup_paused = state.lookup_paused;
+            status.badges = badges;
             status.clone()
         };
         let frame = ServerFrame::from_status(&updated_status);
@@ -256,13 +289,20 @@ impl SharedHub {
         }
 
         let built = build_provider_for_backend(&self.coach_home, &new_cfg.backend);
-        let lookup_paused = self
-            .state
-            .lock()
-            .expect("state lock poisoned")
-            .lookup_paused;
-        let new_status =
-            build_status_from_loaded(&new_cfg, built.health, built.detail, lookup_paused);
+        let (lookup_paused, badges) = {
+            let state = self.state.lock().expect("state lock poisoned");
+            (
+                state.lookup_paused,
+                compute_lifecycle_badges(&state, DAEMON_VERSION),
+            )
+        };
+        let new_status = build_status_from_loaded(
+            &new_cfg,
+            built.health,
+            built.detail,
+            lookup_paused,
+            badges,
+        );
 
         let old_engine = {
             let mut eng_guard = self.engine.write().expect("engine lock poisoned");
@@ -379,6 +419,17 @@ impl RunningWsServer {
         let initial_engine = hub.current_engine();
         background_tasks.push(tokio::spawn(async move {
             initial_engine.warm_up().await;
+        }));
+
+        // Passive daily (<= 1 / 24h) GitHub Releases check for update-available rail badge.
+        let update_hub = Arc::clone(&hub);
+        let update_coach_home = config.coach_home.clone();
+        background_tasks.push(tokio::spawn(async move {
+            if let Some(updated_state) =
+                check_latest_release_if_due(&update_coach_home, DAEMON_VERSION).await
+            {
+                update_hub.apply_update_check_result(updated_state);
+            }
         }));
 
         // Start ~300 ms debounced config.toml / secrets.toml hot-reload watcher.

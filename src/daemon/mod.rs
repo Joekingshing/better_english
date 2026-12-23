@@ -1,4 +1,5 @@
 pub mod runtime;
+pub mod update_check;
 
 use crate::assets::PROTOCOL_VERSION;
 use crate::daemon::runtime::{
@@ -203,6 +204,54 @@ pub async fn run_daemon(
 
 pub fn default_auth_timeout() -> Duration {
     DEFAULT_AUTH_TIMEOUT
+}
+
+/// Gracefully stops the Companion Daemon recorded in `<coachHome>/runtime.json`
+/// after proving via `probe_daemon` that the port/token belong to our live daemon.
+pub async fn stop_running_daemon(coach_home: &Path) -> bool {
+    let Some(info) = read_runtime(coach_home) else {
+        return false;
+    };
+    if !probe_daemon(info.port, &info.token).await {
+        // Stale runtime.json; clean up without signalling any recycled PID.
+        remove_runtime_if_pid(coach_home, info.pid);
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = libc::pid_t::try_from(info.pid) {
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGTERM);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, info.pid);
+            if !handle.is_null() {
+                let _ = TerminateProcess(handle, 0);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if read_runtime(coach_home).is_none_or(|r| r.pid != info.pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    remove_runtime_if_pid(coach_home, info.pid);
+    true
 }
 
 async fn wait_for_termination_signal() {

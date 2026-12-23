@@ -34,7 +34,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_System_Console",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]

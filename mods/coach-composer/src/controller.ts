@@ -179,6 +179,7 @@ export class CoachComposerController {
   private lookupConfig: LookupConfig = { ...DEFAULT_LOOKUP_CONFIG };
   private daemonBadges: string[] = [];
   private herdrVersionBadge: string | null = null;
+  private protocolMismatchBadge: string | null = null;
   private lookupPaused = false;
 
   private blockWidth = 900;
@@ -677,6 +678,9 @@ export class CoachComposerController {
     if (this.herdrVersionBadge && !badges.includes(this.herdrVersionBadge)) {
       badges.push(this.herdrVersionBadge);
     }
+    if (this.protocolMismatchBadge && !badges.includes(this.protocolMismatchBadge)) {
+      badges.push(this.protocolMismatchBadge);
+    }
     const isMac = this.host.platform() === "macos";
     const hotkeyHint = isMac ? "⌘J" : "Ctrl+Shift+J";
     const sendRawHint = isMac ? "⌘↵" : "Ctrl+↵";
@@ -956,6 +960,7 @@ export class CoachComposerController {
       case "auth.ok":
         this.wsAuthed = true;
         this.selfHealAttempted = false;
+        this.protocolMismatchBadge = null;
         this.lookupPaused = Boolean(frame.state?.lookup_paused);
         if (
           typeof frame.state?.expanded_height_px === "number" &&
@@ -985,10 +990,18 @@ export class CoachComposerController {
         this.authRejected = true;
         this.selfHealAttempted = true;
         this.health = "error";
-        this.detail =
-          frame.code === "protocol_mismatch"
-            ? frame.message || "Protocol mismatch — run herdr-coach sync"
-            : frame.message || "Authentication failed";
+        if (frame.code === "protocol_mismatch") {
+          this.protocolMismatchBadge = "run herdr-coach sync";
+          const rawMsg = frame.message?.trim() ?? "";
+          this.detail = rawMsg.includes("run herdr-coach sync")
+            ? rawMsg
+            : rawMsg
+              ? `${rawMsg} — run herdr-coach sync`
+              : "Protocol mismatch — run herdr-coach sync";
+        } else {
+          this.protocolMismatchBadge = null;
+          this.detail = frame.message || "Authentication failed";
+        }
         this.host.notifyRender();
         break;
       case "status.update":

@@ -3,8 +3,8 @@ use crate::assets::{
 };
 use crate::config::state::PersistedState;
 use crate::herdr::install_js::render_install_js;
-use crate::herdr::layout::clone_main_to_main_coach;
-use crate::herdr::HerdrAppRunner;
+use crate::herdr::layout::{clone_main_to_main_coach, sha256_hex};
+use crate::herdr::{now_backup_timestamp, HerdrAppRunner};
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,22 @@ pub struct InstallReport {
     pub app_home: PathBuf,
     pub main_coach_path: PathBuf,
     pub main_coach_hash: String,
+    pub synced_herdr_version: Option<String>,
+    pub backed_up_layout: Option<PathBuf>,
     pub switched_layout: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoSyncOutcome {
+    Skipped,
+    UpToDate,
+    Regenerated {
+        herdr_version: String,
+        new_hash: String,
+    },
+    SyncNeededBadge {
+        herdr_version: String,
+    },
 }
 
 struct TxDir {
@@ -179,9 +194,43 @@ pub fn install_transactional(
     install_transactional_with_hook(opts, runner, || Ok(()))
 }
 
+pub fn sync_transactional(
+    opts: &InstallOptions,
+    runner: &dyn HerdrAppRunner,
+) -> Result<InstallReport> {
+    run_transactional_apply(opts, runner, true, false, || Ok(()))
+}
+
 pub(crate) fn install_transactional_with_hook<F>(
     opts: &InstallOptions,
     runner: &dyn HerdrAppRunner,
+    after_swap_hook: F,
+) -> Result<InstallReport>
+where
+    F: FnOnce() -> Result<()>,
+{
+    run_transactional_apply(opts, runner, false, true, after_swap_hook)
+}
+
+fn unique_backup_path(dir: &Path, prefix: &str) -> PathBuf {
+    let ts = now_backup_timestamp();
+    let candidate = dir.join(format!("{prefix}{ts}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    let mut nonce = [0u8; 3];
+    let _ = getrandom::getrandom(&mut nonce);
+    dir.join(format!(
+        "{prefix}{ts}-{:02x}{:02x}{:02x}",
+        nonce[0], nonce[1], nonce[2]
+    ))
+}
+
+fn run_transactional_apply<F>(
+    opts: &InstallOptions,
+    runner: &dyn HerdrAppRunner,
+    backup_edited_layout: bool,
+    switch_layout: bool,
     after_swap_hook: F,
 ) -> Result<InstallReport>
 where
@@ -202,6 +251,22 @@ where
     let canonical_bin =
         std::fs::canonicalize(&opts.binary_path).unwrap_or_else(|_| opts.binary_path.clone());
     let install_js_content = render_install_js(&canonical_bin);
+
+    let prior_state = PersistedState::load(&opts.coach_home);
+    let main_coach_target = opts.app_home.join("layouts").join("main-coach.json");
+    let mut edited_layout_bytes: Option<Vec<u8>> = None;
+    if backup_edited_layout && main_coach_target.is_file() {
+        if let Ok(existing_bytes) = std::fs::read(&main_coach_target) {
+            let actual_hash = sha256_hex(&existing_bytes);
+            let is_edited = match prior_state.main_coach_hash.as_deref() {
+                Some(recorded) => actual_hash != recorded,
+                None => actual_hash != main_coach_hash,
+            };
+            if is_edited {
+                edited_layout_bytes = Some(existing_bytes);
+            }
+        }
+    }
 
     // 1. Stage all writes strictly outside <appHome>.
     let tx = TxDir::create_outside(&opts.app_home)?;
@@ -231,10 +296,20 @@ where
 
     let composer_target = mods_dir.join("coach-composer");
     let lookup_target = mods_dir.join("coach-lookup");
-    let main_coach_target = opts.app_home.join("layouts").join("main-coach.json");
 
     let mut committed = Vec::new();
+    let mut created_backup_path: Option<PathBuf> = None;
+
     let tx_result: Result<()> = (|| {
+        if let Some(ref existing_bytes) = edited_layout_bytes {
+            let bak_path =
+                unique_backup_path(&opts.app_home.join("layouts"), "main-coach.bak-");
+            std::fs::write(&bak_path, existing_bytes).with_context(|| {
+                format!("back up edited main-coach.json to {}", bak_path.display())
+            })?;
+            created_backup_path = Some(bak_path);
+        }
+
         swap_entry(
             &stage.join("coach-composer"),
             &composer_target,
@@ -263,21 +338,120 @@ where
 
     if let Err(err) = tx_result {
         rollback(&mut committed, created_mods_dir);
+        if let Some(bak) = created_backup_path {
+            let _ = std::fs::remove_file(bak);
+        }
         return Err(err);
     }
 
-    // Record generated main-coach hash in state.json (never touches keys.json or config.toml).
+    // Record synced Herdr version & generated main-coach hash in state.json
+    // (never touches keys.json or config.toml).
+    let synced_herdr_version = runner.herdr_version(&opts.app_home);
     let mut state = PersistedState::load(&opts.coach_home);
     state.main_coach_hash = Some(main_coach_hash.clone());
+    if synced_herdr_version.is_some() {
+        state.synced_herdr_version = synced_herdr_version.clone();
+    }
+    state.sync_needed = false;
     let _ = state.save(&opts.coach_home);
 
-    let switched_layout = runner.switch_layout_if_running(&opts.app_home, "main-coach");
+    let switched_layout = if switch_layout {
+        runner.switch_layout_if_running(&opts.app_home, "main-coach")
+    } else {
+        false
+    };
 
     Ok(InstallReport {
         app_home: opts.app_home.clone(),
         main_coach_path: main_coach_target,
         main_coach_hash,
+        synced_herdr_version,
+        backed_up_layout: created_backup_path,
         switched_layout,
+    })
+}
+
+/// Runs startup auto-sync check invoked by `herdr-coach ensure`:
+/// - When Herdr's version changed since `synced_herdr_version` and `main-coach.json` still
+///   matches the recorded `main_coach_hash`, silently regenerates `main-coach.json` from
+///   `layouts/main.json` via atomic staging outside `<appHome>` and updates `state.json`.
+/// - When the user manually edited `main-coach.json` (hash mismatch), leaves `main-coach.json`
+///   untouched and sets `state.sync_needed = true` so the Companion Daemon emits the
+///   `"Herdr updated — sync needed"` rail badge.
+pub fn auto_sync_layout_on_ensure(
+    app_home: &Path,
+    coach_home: &Path,
+    runner: &dyn HerdrAppRunner,
+) -> Result<AutoSyncOutcome> {
+    let mut state = PersistedState::load(coach_home);
+    let Some(recorded_hash) = state.main_coach_hash.clone() else {
+        return Ok(AutoSyncOutcome::Skipped);
+    };
+
+    let main_layout_path = app_home.join("layouts").join("main.json");
+    let main_coach_path = app_home.join("layouts").join("main-coach.json");
+    if !main_layout_path.is_file() || !main_coach_path.is_file() {
+        return Ok(AutoSyncOutcome::Skipped);
+    }
+
+    let Some(current_version) = runner.herdr_version(app_home) else {
+        return Ok(AutoSyncOutcome::Skipped);
+    };
+
+    if state.synced_herdr_version.as_deref() == Some(current_version.as_str()) {
+        if state.sync_needed {
+            state.sync_needed = false;
+            let _ = state.save(coach_home);
+        }
+        return Ok(AutoSyncOutcome::UpToDate);
+    }
+
+    let existing_bytes = std::fs::read(&main_coach_path)
+        .with_context(|| format!("read {}", main_coach_path.display()))?;
+    let actual_hash = sha256_hex(&existing_bytes);
+
+    if actual_hash != recorded_hash {
+        if !state.sync_needed {
+            state.sync_needed = true;
+            state.save(coach_home)?;
+        }
+        return Ok(AutoSyncOutcome::SyncNeededBadge {
+            herdr_version: current_version,
+        });
+    }
+
+    // Unedited layout on Herdr upgrade -> regenerate main-coach.json atomically.
+    let main_json = std::fs::read_to_string(&main_layout_path)
+        .with_context(|| format!("read {}", main_layout_path.display()))?;
+    let (new_main_coach_json, new_hash) = clone_main_to_main_coach(&main_json)?;
+
+    let tx = TxDir::create_outside(app_home)?;
+    let stage = tx.stage();
+    let backup = tx.backup();
+    std::fs::create_dir_all(&stage)?;
+    std::fs::create_dir_all(&backup)?;
+    let staged_layout = stage.join("main-coach.json");
+    std::fs::write(&staged_layout, &new_main_coach_json)?;
+
+    let mut committed = Vec::new();
+    if let Err(err) = swap_entry(
+        &staged_layout,
+        &main_coach_path,
+        &backup.join("main-coach.json"),
+        &mut committed,
+    ) {
+        rollback(&mut committed, None);
+        return Err(err);
+    }
+
+    state.synced_herdr_version = Some(current_version.clone());
+    state.main_coach_hash = Some(new_hash.clone());
+    state.sync_needed = false;
+    state.save(coach_home)?;
+
+    Ok(AutoSyncOutcome::Regenerated {
+        herdr_version: current_version,
+        new_hash,
     })
 }
 

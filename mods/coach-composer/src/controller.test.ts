@@ -1094,4 +1094,66 @@ describe("CoachComposerController (Seam 3: HerdrHost)", () => {
 
     await controller.close();
   });
+
+  it("renders compatibility and lifecycle rail badges (Herdr too old with no upper bound, protocol_mismatch sync badge, sync-needed, and update-available)", async () => {
+    // 1. Outdated Herdr (< 0.1.21) shows "Herdr too old"
+    const oldHost = new FakeHerdrHost();
+    oldHost.currentUpdates = { app: { version: "0.1.20" } };
+    const oldCtrl = new CoachComposerController(oldHost, DEFAULT_BINS);
+    oldCtrl.init();
+    await flushMicrotasks();
+    assert.ok(oldCtrl.getSnapshot().badges.includes("Herdr too old"));
+
+    // 2. Newer Herdr (no upper bound, e.g. 2.5.0) shows NO "Herdr too old" badge
+    const futureHost = new FakeHerdrHost();
+    futureHost.currentUpdates = { app: { version: "2.5.0" } };
+    const futureCtrl = new CoachComposerController(futureHost, DEFAULT_BINS);
+    futureCtrl.init();
+    await flushMicrotasks();
+    assert.ok(!futureCtrl.getSnapshot().badges.includes("Herdr too old"));
+
+    // 3. protocol_mismatch always surfaces "run herdr-coach sync" in both detail and badges (even if message omits it)
+    futureHost.lastWs!.pushIncoming({
+      type: "auth.error",
+      code: "protocol_mismatch",
+      message: "version mismatch",
+    });
+    futureHost.lastWs!.failRead(new Error("closed"));
+    await flushMicrotasks();
+    let snap = futureCtrl.getSnapshot();
+    assert.equal(snap.health, "error");
+    assert.match(snap.detail ?? "", /run herdr-coach sync/);
+    assert.ok(
+      snap.badges.includes("run herdr-coach sync"),
+      `expected "run herdr-coach sync" badge, got: ${JSON.stringify(snap.badges)}`,
+    );
+
+    // 4. Reconnecting with auth.ok clears protocol_mismatch badge and surfaces daemon sync-needed & update-available badges
+    await futureCtrl.bootDaemon();
+    await flushMicrotasks();
+    futureHost.lastWs!.pushIncoming({
+      type: "auth.ok",
+      protocol_version: PROTOCOL_VERSION,
+      daemon_version: "0.1.0",
+      min_herdr_version: "0.1.21",
+      state: { lookup_paused: false, expanded_height_px: 216 },
+      status: {
+        health: "ready",
+        backend: "deepseek",
+        model: "deepseek-flash",
+        lookup_paused: false,
+        badges: ["Herdr updated — sync needed", "herdr-coach update available"],
+        detail: null,
+      },
+    });
+    await flushMicrotasks();
+
+    snap = futureCtrl.getSnapshot();
+    assert.ok(!snap.badges.includes("run herdr-coach sync"));
+    assert.ok(snap.badges.includes("Herdr updated — sync needed"));
+    assert.ok(snap.badges.includes("herdr-coach update available"));
+
+    await oldCtrl.close();
+    await futureCtrl.close();
+  });
 });
