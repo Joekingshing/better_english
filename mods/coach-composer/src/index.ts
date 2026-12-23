@@ -30,6 +30,11 @@ import type {
 } from "../../shared/herdr-host";
 import { herdrTheme, type HerdrThemeColors } from "../../shared/theme";
 import { CoachComposerController, type ComposerSnapshot } from "./controller";
+import {
+  formatTokenWarningBanner,
+  parsePreviewLines,
+  type PreviewPiece,
+} from "./protection";
 
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -101,10 +106,6 @@ function createLiveHerdrHost(cx: AsyncContext): HerdrHost {
       cx.notify();
     },
   };
-}
-
-function splitWrapPieces(text: string): string[] {
-  return text.match(/\S+\s*|\s+/g) ?? [text];
 }
 
 export default class CoachComposerView extends View {
@@ -447,30 +448,59 @@ export default class CoachComposerView extends View {
                 ),
               ),
           )
-          // Rewrite body (with subtle theme-accent emphasis on pure-English changed spans)
+          // Rewrite body (renders compact Tier-2 pills and pure-English changed spans)
           .when(
             snap.coachStatus !== "natural" && Boolean(snap.previewRewrite),
             (e) => {
-              if (hasChangedSegments) {
-                const pieces = snap.rewriteSegments.flatMap((seg) =>
-                  splitWrapPieces(seg.text).map((piece) => ({
-                    text: piece,
-                    changed: seg.changed,
-                  })),
+              const hasPills =
+                snap.previewRewrite.includes("[code · ") ||
+                snap.previewRewrite.includes("[trace · ");
+              if (hasChangedSegments || hasPills) {
+                const lines = parsePreviewLines(
+                  snap.previewRewrite,
+                  snap.rewriteSegments,
+                  hasChangedSegments,
                 );
                 return e.child(
-                  h_flex()
-                    .flex_wrap()
+                  v_flex()
                     .w_full()
-                    .gap(0)
-                    .text_size(12.5)
-                    .line_height("18px")
+                    .gap(3)
                     .children(
-                      pieces.map((p) =>
-                        div()
-                          .text_color(p.changed ? t.accent : t.foreground)
-                          .when(p.changed, (s) => s.font_semibold())
-                          .child(p.text),
+                      lines.map((pieces) =>
+                        h_flex()
+                          .flex_wrap()
+                          .items_center()
+                          .w_full()
+                          .gap(0)
+                          .text_size(12.5)
+                          .line_height("18px")
+                          .children(
+                            pieces.length > 0
+                              ? pieces.map((p: PreviewPiece) =>
+                                  p.kind === "pill"
+                                    ? div()
+                                        .px(5)
+                                        .py(1)
+                                        .mx(2)
+                                        .rounded(4)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .bg(t.raised)
+                                        .text_size(11)
+                                        .font_medium()
+                                        .text_color(t.muted)
+                                        .child(p.text)
+                                    : div()
+                                        .text_color(
+                                          p.changed ? t.accent : t.foreground,
+                                        )
+                                        .when(p.changed, (s) =>
+                                          s.font_semibold(),
+                                        )
+                                        .child(p.text),
+                                )
+                              : [div().h(6)],
+                          ),
                       ),
                     ),
                 );
@@ -486,7 +516,7 @@ export default class CoachComposerView extends View {
               );
             },
           )
-          // Optional amber token_warnings banner (seam for Ticket #18)
+          // Optional amber token_warnings banner (Tier-2 fallback / Tier-3 drift)
           .when(snap.tokenWarnings.length > 0, (e) =>
             e.child(
               v_flex()
@@ -501,9 +531,7 @@ export default class CoachComposerView extends View {
                     .text_size(11)
                     .font_semibold()
                     .text_color(t.working)
-                    .child(
-                      `⚠ Token check — review (⇥ Edit) or Send Raw (${snap.sendRawHint})`,
-                    ),
+                    .child(formatTokenWarningBanner(snap.sendRawHint)),
                 )
                 .children(
                   snap.tokenWarnings.map((w) =>

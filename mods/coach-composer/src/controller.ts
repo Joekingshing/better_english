@@ -28,6 +28,7 @@ import {
   type ServerFrame,
   type TimingMs,
 } from "../../shared/protocol";
+import { applyTrailingSpaceGuard } from "./protection";
 
 export interface ComposerCallbacks {
   onFocusInput?: () => void;
@@ -745,7 +746,7 @@ export class CoachComposerController {
       return;
     }
 
-    const sanitized = sanitizeForPtyInjection(rawText);
+    const sanitized = applyTrailingSpaceGuard(sanitizeForPtyInjection(rawText));
     if (!sanitized) return;
 
     const prevClip = this.host.readClipboard();
@@ -929,6 +930,16 @@ export class CoachComposerController {
       case "coach.done":
         if (frame.request_id !== this.activeCoachReqId) return;
         this.activeCoachReqId = 0;
+        if (frame.status === "passthrough") {
+          const toSend = frame.final_rewrite || this.draft;
+          this.resetCoachingState();
+          if (toSend.trim().length > 0) {
+            this.injectIntoTerminal(toSend);
+          } else {
+            this.host.notifyRender();
+          }
+          break;
+        }
         this.coachPhase = "ready";
         this.coachStatus = frame.status;
         this.coachPreview = frame.preview_rewrite;

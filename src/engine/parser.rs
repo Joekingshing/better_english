@@ -1,3 +1,4 @@
+use crate::engine::protection::{replace_placeholders_for_preview, MaskedBlock};
 use crate::ws::protocol::{CoachChip, CoachStatus};
 use serde::Deserialize;
 
@@ -190,6 +191,7 @@ pub struct IncrementalCoachParser {
     state: ParserState,
     emitted_status: bool,
     emitted_rewrite_bytes: usize,
+    blocks: Vec<MaskedBlock>,
 }
 
 impl Default for IncrementalCoachParser {
@@ -200,6 +202,10 @@ impl Default for IncrementalCoachParser {
 
 impl IncrementalCoachParser {
     pub fn new() -> Self {
+        Self::with_blocks(Vec::new())
+    }
+
+    pub fn with_blocks(blocks: Vec<MaskedBlock>) -> Self {
         Self {
             raw: String::new(),
             fence_resolved: false,
@@ -207,6 +213,7 @@ impl IncrementalCoachParser {
             state: ParserState::ExpectRootBrace,
             emitted_status: false,
             emitted_rewrite_bytes: 0,
+            blocks,
         }
     }
 
@@ -543,8 +550,9 @@ impl IncrementalCoachParser {
             }
         }
         if safe_end > self.emitted_rewrite_bytes {
-            let delta = decoded[self.emitted_rewrite_bytes..safe_end].to_string();
+            let raw_delta = &decoded[self.emitted_rewrite_bytes..safe_end];
             self.emitted_rewrite_bytes = safe_end;
+            let delta = replace_placeholders_for_preview(raw_delta, &self.blocks);
             if !delta.is_empty() {
                 events.push(CoachStreamEvent::RewriteDelta(delta));
             }
