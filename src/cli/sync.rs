@@ -12,7 +12,6 @@ pub fn cmd_sync() -> Result<()> {
         app_home,
         coach_home,
         binary_path,
-        no_keys: true,
     };
 
     let runner = SystemHerdrAppRunner;

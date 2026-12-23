@@ -76,7 +76,7 @@ jobs:
             packaging/homebrew/herdr-coach.rb.tmpl > "$rendered"
           ruby -c "$rendered"
 
-      - name: Sandboxed real `herdr-app check` smoke test (macOS arm64)
+      - name: Sandboxed real `herdr-app check` + `doctor` + edited-layout `sync` smoke test (macOS arm64)
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -104,14 +104,196 @@ jobs:
           }
           JSON
 
+          # Local loopback stub for hermetic zero-quota `herdr-coach doctor` backend reachability.
+          port_file="${RUNNER_TEMP}/ci-models-port.txt"
+          rm -f "$port_file"
+          python3 - "$port_file" <<'PY' &
+          import http.server, socketserver, sys
+          port_file = sys.argv[1]
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  body = b'{"data":[{"id":"ci-stub"}]}'
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *args):
+                  pass
+          with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+              with open(port_file, "w") as f:
+                  f.write(str(httpd.server_address[1]))
+              httpd.serve_forever()
+          PY
+          stub_pid=$!
+          trap 'kill "$stub_pid" 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 50); do
+            [ -s "$port_file" ] && break
+            sleep 0.1
+          done
+          stub_port="$(cat "$port_file")"
+          cat > "$HERDR_COACH_HOME/config.toml" <<TOML
+          [coach]
+          backend = "ci-stub"
+
+          [backends.ci-stub]
+          adapter = "openai-compat"
+          base_url = "http://127.0.0.1:${stub_port}/v1"
+          model = "ci-stub"
+          TOML
+
           ./target/debug/herdr-coach install --no-keys
           herdr-app check "$HERDR_APP_HOME/mods/coach-composer"
           herdr-app check "$HERDR_APP_HOME/mods/coach-lookup"
+          ./target/debug/herdr-coach doctor
+
+          # Verify edited-layout `sync` backs up to `main-coach.bak-*` and regenerates cleanly.
+          printf '{"id":"root","user_ci_edit":true,"children":[]}\n' > "$HERDR_APP_HOME/layouts/main-coach.json"
           ./target/debug/herdr-coach sync
+          bak_file="$(ls -1 "$HERDR_APP_HOME/layouts"/main-coach.bak-* | head -n 1)"
+          test -f "$bak_file"
+          grep -q 'user_ci_edit' "$bak_file"
+          grep -q 'coach-composer' "$HERDR_APP_HOME/layouts/main-coach.json"
+          herdr-app check "$HERDR_APP_HOME/mods/coach-composer"
+          herdr-app check "$HERDR_APP_HOME/mods/coach-lookup"
+
           ./target/debug/herdr-coach uninstall --purge --yes
           test ! -d "$HERDR_COACH_HOME"
           test ! -d "$HERDR_APP_HOME/mods/coach-composer"
           test ! -d "$HERDR_APP_HOME/mods/coach-lookup"
+
+      - name: Sandboxed POSIX installer + lifecycle smoke test (ubuntu-latest)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sandbox="${RUNNER_TEMP}/herdr-linux-smoke"
+          rm -rf "$sandbox"
+          app_home="${sandbox}/herdr-app"
+          coach_home="${sandbox}/herdr-coach"
+          install_dir="${sandbox}/local-bin"
+          fake_bin_dir="${sandbox}/fake-bin"
+          dist_dir="${sandbox}/dist"
+          mkdir -p "$app_home/layouts" "$coach_home" "$install_dir" "$fake_bin_dir" "$dist_dir"
+
+          cat > "$app_home/layouts/main.json" <<'JSON'
+          {
+            "id": "root",
+            "type": "row",
+            "children": [
+              {
+                "id": "main",
+                "type": "block",
+                "background": "border",
+                "content": { "tab": "active" }
+              }
+            ]
+          }
+          JSON
+
+          cat > "$fake_bin_dir/herdr-app" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            --version) echo "herdr-app 0.1.21"; exit 0 ;;
+            check) exit 0 ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod +x "$fake_bin_dir/herdr-app"
+
+          asset_name="herdr-coach-v0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+          cp ./target/debug/herdr-coach "${dist_dir}/herdr-coach"
+          tar -czf "${dist_dir}/${asset_name}" -C "$dist_dir" herdr-coach
+          rm -f "${dist_dir}/herdr-coach"
+          (cd "$dist_dir" && sha256sum "$asset_name" > SHA256SUMS)
+
+          port_file="${sandbox}/server-port.txt"
+          python3 - "$port_file" "$dist_dir" "$asset_name" <<'PY' &
+          import http.server, json, os, socketserver, sys
+          port_file, dist_dir, asset_name = sys.argv[1], sys.argv[2], sys.argv[3]
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  host = self.headers.get("Host", f"127.0.0.1:{self.server.server_address[1]}")
+                  if self.path == "/releases/latest":
+                      body = json.dumps({
+                          "tag_name": "v0.1.0",
+                          "assets": [
+                              {"name": asset_name, "browser_download_url": f"http://{host}/download/{asset_name}"},
+                              {"name": "SHA256SUMS", "browser_download_url": f"http://{host}/download/SHA256SUMS"},
+                          ],
+                      }).encode()
+                      ctype = "application/json"
+                  elif self.path == "/download/SHA256SUMS":
+                      body = open(os.path.join(dist_dir, "SHA256SUMS"), "rb").read()
+                      ctype = "text/plain"
+                  elif self.path == f"/download/{asset_name}":
+                      body = open(os.path.join(dist_dir, asset_name), "rb").read()
+                      ctype = "application/octet-stream"
+                  elif self.path == "/v1/models":
+                      body = b'{"data":[{"id":"ci-stub"}]}'
+                      ctype = "application/json"
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+                      return
+                  self.send_response(200)
+                  self.send_header("Content-Type", ctype)
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *args):
+                  pass
+          with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+              with open(port_file, "w") as f:
+                  f.write(str(httpd.server_address[1]))
+              httpd.serve_forever()
+          PY
+          stub_pid=$!
+          trap 'kill "$stub_pid" 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 50); do
+            [ -s "$port_file" ] && break
+            sleep 0.1
+          done
+          stub_port="$(cat "$port_file")"
+
+          export HERDR_APP_HOME="$app_home"
+          export HERDR_COACH_HOME="$coach_home"
+          export HERDR_APP_BIN="$fake_bin_dir/herdr-app"
+          export HERDR_COACH_INSTALL_DIR="$install_dir"
+          export HERDR_COACH_RELEASES_API_URL="http://127.0.0.1:${stub_port}/releases/latest"
+
+          cat > "$coach_home/config.toml" <<TOML
+          [coach]
+          backend = "ci-stub"
+
+          [backends.ci-stub]
+          adapter = "openai-compat"
+          base_url = "http://127.0.0.1:${stub_port}/v1"
+          model = "ci-stub"
+          TOML
+
+          sh scripts/install.sh --no-keys
+          installed_bin="${install_dir}/herdr-coach"
+          test -x "$installed_bin"
+          test -f "$app_home/mods/coach-composer/main.js"
+          test -f "$app_home/mods/coach-lookup/main.js"
+
+          "$installed_bin" doctor
+
+          printf '{"id":"root","linux_user_edit":true,"children":[]}\n' > "$app_home/layouts/main-coach.json"
+          "$installed_bin" sync
+          bak_file="$(ls -1 "$app_home/layouts"/main-coach.bak-* | head -n 1)"
+          test -f "$bak_file"
+          grep -q 'linux_user_edit' "$bak_file"
+          grep -q 'coach-composer' "$app_home/layouts/main-coach.json"
+
+          HERDR_COACH_INSTALL_BIN="$installed_bin" "$installed_bin" uninstall --purge --yes
+          test ! -e "$installed_bin"
+          test ! -d "$coach_home"
+          test ! -d "$app_home/mods/coach-composer"
+          test ! -d "$app_home/mods/coach-lookup"
 
       - name: Windows installer + user PATH cleanup smoke test (windows-latest)
         if: runner.os == 'Windows'

@@ -175,7 +175,8 @@ esac"#,
         let _ = ws.close(None).await;
     }
 
-    // 3. User manually edits main-coach.json, then Herdr upgrades to 0.1.23
+    // 3. User manually edits main-coach.json, then Herdr restarts after upgrading to 0.1.23
+    let _ = herdr_coach::daemon::stop_running_daemon(&coach_home).await;
     let user_edited = r#"{"id":"root","user_custom_edit":true,"children":[]}"#;
     std::fs::write(app_home.join("layouts/main-coach.json"), user_edited).unwrap();
     std::fs::write(&version_file, "0.1.23\n").unwrap();
@@ -1336,6 +1337,562 @@ esac"#,
         !coach_home.exists(),
         "uninstall --purge must remove <coachHome> completely"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_update_check_rechecks_after_24h_window_and_broadcasts_badge() {
+    use herdr_coach::config::state::PersistedState;
+    use herdr_coach::daemon::runtime::now_unix_secs;
+    use herdr_coach::daemon::update_check::{UpdateCheckSchedule, UPDATE_CHECK_INTERVAL_SECS};
+    use herdr_coach::ws::{RunningWsServer, WsServerConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&hits);
+    let (base_url, stub_handle) = spawn_http_stub(move |_req| {
+        hits_cb.fetch_add(1, Ordering::SeqCst);
+        let body = serde_json::json!({
+            "tag_name": "v9.9.9",
+            "assets": []
+        })
+        .to_string()
+        .into_bytes();
+        (200, "application/json", body)
+    })
+    .await;
+
+    let coach_home = TempDir::new().unwrap();
+    std::fs::write(
+        coach_home.path().join("config.toml"),
+        "[coach]\nbackend = \"ollama\"\n",
+    )
+    .unwrap();
+
+    // Seed recent check timestamp (within 24h window): initial tick must NOT hit GitHub Releases.
+    let initial_state = PersistedState {
+        last_update_check_at: Some(now_unix_secs().saturating_sub(60)),
+        ..Default::default()
+    };
+    initial_state.save(coach_home.path()).unwrap();
+
+    let token = "1122334455667788".repeat(4);
+    let server = RunningWsServer::start_with_update_schedule(
+        WsServerConfig {
+            token: token.clone(),
+            coach_home: coach_home.path().to_path_buf(),
+            auth_timeout: Duration::from_secs(5),
+            idle_grace: Duration::from_secs(30),
+        },
+        Some(UpdateCheckSchedule {
+            poll_interval: Duration::from_millis(60),
+            min_interval_secs: UPDATE_CHECK_INTERVAL_SECS,
+            releases_api_url: Some(format!("{base_url}/releases/latest")),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}", server.addr))
+        .await
+        .unwrap();
+    let auth = serde_json::to_string(&ClientFrame::Auth {
+        token,
+        protocol_version: PROTOCOL_VERSION,
+        client: "coach-composer".into(),
+    })
+    .unwrap();
+    ws.send(Message::Text(auth.into())).await.unwrap();
+
+    let first_frame: ServerFrame =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    match first_frame {
+        ServerFrame::AuthOk { status, .. } => {
+            assert!(
+                !status
+                    .badges
+                    .contains(&"herdr-coach update available".to_string()),
+                "must not show update badge before periodic check finds a release: {:?}",
+                status.badges
+            );
+        }
+        other => panic!("expected AuthOk, got {other:?}"),
+    }
+
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "periodic loop must stay throttled while < 24h elapsed"
+    );
+
+    // Simulate the 24h window elapsing while the daemon remains open.
+    let mut aged_state = PersistedState::load(coach_home.path());
+    aged_state.last_update_check_at =
+        Some(now_unix_secs().saturating_sub(UPDATE_CHECK_INTERVAL_SECS + 10));
+    aged_state.save(coach_home.path()).unwrap();
+
+    // Without restarting the daemon, the periodic loop must wake, check releases, and broadcast status.update.
+    let mut saw_broadcast = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
+            Ok(Some(Ok(msg))) => {
+                let frame: ServerFrame =
+                    serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+                if let ServerFrame::StatusUpdate { badges, .. } = frame {
+                    if badges.contains(&"herdr-coach update available".to_string()) {
+                        saw_broadcast = true;
+                        break;
+                    }
+                }
+            }
+            _ => continue,
+        }
+    }
+    assert!(
+        saw_broadcast,
+        "long-running daemon must broadcast update-available badge once 24h window elapses"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Subsequent ticks must stay throttled for the next 24h window.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "periodic loop must re-throttle for 24h after successful check"
+    );
+
+    let _ = ws.close(None).await;
+    let _ = server.shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), server.handle)
+        .await
+        .expect("server must shut down cleanly")
+        .expect("server join ok")
+        .expect("server returned ok");
+    stub_handle.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_from_sandbox_or_homebrew_never_deletes_unrelated_host_script_binary() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = TempDir::new().unwrap();
+    let fake_home = sandbox.path().join("fake-home");
+    let host_script_bin = fake_home.join(".local/bin/herdr-coach");
+    let app_home = sandbox.path().join("herdr-app");
+    let coach_home = sandbox.path().join("herdr-coach");
+    let bin_dir = sandbox.path().join("fake-bin");
+    std::fs::create_dir_all(host_script_bin.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(app_home.join("layouts")).unwrap();
+    std::fs::create_dir_all(&coach_home).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    std::fs::write(app_home.join("layouts/main.json"), sample_main_layout("v0.1.21")).unwrap();
+    let fake_herdr = write_fake_herdr_app(
+        &bin_dir,
+        "herdr-app",
+        "case \"$1\" in\n  --version) echo \"herdr-app 0.1.21\"; exit 0 ;;\n  check) exit 0 ;;\n  *) exit 1 ;;\nesac",
+    );
+
+    let sentinel = b"#!/bin/sh\necho HOST_SCRIPT_BINARY\n";
+    std::fs::write(&host_script_bin, sentinel).unwrap();
+    std::fs::set_permissions(&host_script_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Sandboxed uninstall from target/debug/herdr-coach (without HERDR_COACH_INSTALL_BIN)
+    //    must NOT delete host ~/.local/bin/herdr-coach.
+    let install1 = Command::new(bin_path())
+        .args(["install", "--no-keys"])
+        .env("HOME", &fake_home)
+        .env("HERDR_APP_HOME", &app_home)
+        .env("HERDR_COACH_HOME", &coach_home)
+        .env("HERDR_APP_BIN", &fake_herdr)
+        .output()
+        .unwrap();
+    assert!(install1.status.success());
+
+    let uninst1 = Command::new(bin_path())
+        .args(["uninstall", "--purge", "--yes"])
+        .env("HOME", &fake_home)
+        .env("HERDR_APP_HOME", &app_home)
+        .env("HERDR_COACH_HOME", &coach_home)
+        .env("HERDR_APP_BIN", &fake_herdr)
+        .env_remove("HERDR_COACH_INSTALL_BIN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(uninst1.status.success());
+    assert!(
+        host_script_bin.is_file(),
+        "sandboxed uninstall from cargo binary must NOT delete unrelated host ~/.local/bin/herdr-coach"
+    );
+    assert_eq!(std::fs::read(&host_script_bin).unwrap(), sentinel);
+
+    // 2. Homebrew uninstall must NOT delete unrelated host ~/.local/bin/herdr-coach either.
+    let brew_bin_dir = sandbox.path().join("Cellar/herdr-coach/0.1.0/bin");
+    std::fs::create_dir_all(&brew_bin_dir).unwrap();
+    let brew_bin = brew_bin_dir.join("herdr-coach");
+    std::fs::copy(bin_path(), &brew_bin).unwrap();
+    std::fs::set_permissions(&brew_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let install2 = Command::new(&brew_bin)
+        .args(["install", "--no-keys"])
+        .env("HOME", &fake_home)
+        .env("HERDR_APP_HOME", &app_home)
+        .env("HERDR_COACH_HOME", &coach_home)
+        .env("HERDR_APP_BIN", &fake_herdr)
+        .output()
+        .unwrap();
+    assert!(install2.status.success());
+
+    let uninst2 = Command::new(&brew_bin)
+        .args(["uninstall", "--purge", "--yes"])
+        .env("HOME", &fake_home)
+        .env("HERDR_APP_HOME", &app_home)
+        .env("HERDR_COACH_HOME", &coach_home)
+        .env("HERDR_APP_BIN", &fake_herdr)
+        .env_remove("HERDR_COACH_INSTALL_BIN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(uninst2.status.success());
+    assert!(
+        host_script_bin.is_file(),
+        "Homebrew uninstall must NOT delete unrelated host ~/.local/bin/herdr-coach"
+    );
+
+    // 3. Running uninstall FROM ~/.local/bin/herdr-coach itself DOES remove the script-installed binary.
+    std::fs::copy(bin_path(), &host_script_bin).unwrap();
+    std::fs::set_permissions(&host_script_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let install3 = Command::new(&host_script_bin)
+        .args(["install", "--no-keys"])
+        .env("HOME", &fake_home)
+        .env("HERDR_APP_HOME", &app_home)
+        .env("HERDR_COACH_HOME", &coach_home)
+        .env("HERDR_APP_BIN", &fake_herdr)
+        .output()
+        .unwrap();
+    assert!(install3.status.success());
+
+    let uninst3 = Command::new(&host_script_bin)
+        .args(["uninstall", "--purge", "--yes"])
+        .env("HOME", &fake_home)
+        .env("HERDR_APP_HOME", &app_home)
+        .env("HERDR_COACH_HOME", &coach_home)
+        .env("HERDR_APP_BIN", &fake_herdr)
+        .env_remove("HERDR_COACH_INSTALL_BIN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(uninst3.status.success());
+    assert!(
+        !host_script_bin.exists(),
+        "running uninstall from ~/.local/bin/herdr-coach itself must remove the script binary"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn homebrew_symlink_preserved_in_install_js_and_binary_upgrade_auto_syncs_mods() {
+    use herdr_coach::assets::{COACH_COMPOSER_MAIN_JS, COACH_LOOKUP_MAIN_JS, DAEMON_VERSION};
+    use herdr_coach::cli::doctor::parse_install_js;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::time::{Duration, Instant};
+
+    let sandbox = TempDir::new().unwrap();
+    let app_home = sandbox.path().join("herdr-app");
+    let coach_home = sandbox.path().join("herdr-coach");
+    let fake_bin_dir = sandbox.path().join("fake-bin");
+    let brew_prefix = sandbox.path().join("homebrew");
+    let cellar_v1 = brew_prefix.join("Cellar/herdr-coach/0.1.0/bin");
+    let brew_bin_dir = brew_prefix.join("bin");
+    std::fs::create_dir_all(app_home.join("layouts")).unwrap();
+    std::fs::create_dir_all(&coach_home).unwrap();
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+    std::fs::create_dir_all(&cellar_v1).unwrap();
+    std::fs::create_dir_all(&brew_bin_dir).unwrap();
+
+    std::fs::write(
+        coach_home.join("config.toml"),
+        "[coach]\nbackend = \"ollama\"\n",
+    )
+    .unwrap();
+    std::fs::write(app_home.join("layouts/main.json"), sample_main_layout("v0.1.21")).unwrap();
+    let fake_herdr = write_fake_herdr_app(
+        &fake_bin_dir,
+        "herdr-app",
+        "case \"$1\" in\n  --version) echo \"herdr-app 0.1.21\"; exit 0 ;;\n  check) exit 0 ;;\n  *) exit 1 ;;\nesac",
+    );
+
+    let cellar_bin_v1 = cellar_v1.join("herdr-coach");
+    std::fs::copy(bin_path(), &cellar_bin_v1).unwrap();
+    std::fs::set_permissions(&cellar_bin_v1, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let brew_symlink = brew_bin_dir.join("herdr-coach");
+    symlink("../Cellar/herdr-coach/0.1.0/bin/herdr-coach", &brew_symlink).unwrap();
+
+    // 1. Install via Homebrew symlink -> install.js MUST store stable symlink path (NO /Cellar/).
+    let install_out = Command::new(&brew_symlink)
+        .args(["install", "--no-keys"])
+        .env("HERDR_APP_HOME", &app_home)
+        .env("HERDR_COACH_HOME", &coach_home)
+        .env("HERDR_APP_BIN", &fake_herdr)
+        .output()
+        .unwrap();
+    assert!(
+        install_out.status.success(),
+        "homebrew install failed: {}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+
+    let install_js =
+        std::fs::read_to_string(app_home.join("mods/coach-composer/install.js")).unwrap();
+    let parsed_js = parse_install_js(&install_js);
+    let host_bin = parsed_js.host_bin.expect("HOST_BIN in install.js");
+    assert!(
+        !host_bin.contains("/Cellar/"),
+        "install.js must NOT canonicalize through Homebrew Cellar symlink, got: {host_bin}"
+    );
+    assert!(
+        host_bin.ends_with("/homebrew/bin/herdr-coach"),
+        "install.js must preserve stable Homebrew bin symlink, got: {host_bin}"
+    );
+
+    let state1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(coach_home.join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        state1["synced_coach_version"].as_str(),
+        Some(DAEMON_VERSION),
+        "install must record synced_coach_version in state.json"
+    );
+
+    // 2. Simulate `brew upgrade herdr-coach` replacing Cellar/0.1.0 -> Cellar/0.2.0 + repointing symlink.
+    let cellar_v2 = brew_prefix.join("Cellar/herdr-coach/0.2.0/bin");
+    std::fs::create_dir_all(&cellar_v2).unwrap();
+    let cellar_bin_v2 = cellar_v2.join("herdr-coach");
+    std::fs::copy(bin_path(), &cellar_bin_v2).unwrap();
+    std::fs::set_permissions(&cellar_bin_v2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_file(&brew_symlink).unwrap();
+    symlink("../Cellar/herdr-coach/0.2.0/bin/herdr-coach", &brew_symlink).unwrap();
+    std::fs::remove_dir_all(brew_prefix.join("Cellar/herdr-coach/0.1.0")).unwrap();
+
+    // Simulate older installed mods + older synced_coach_version while main-coach.json is UNEDITED.
+    std::fs::write(app_home.join("mods/coach-composer/main.js"), "// OLD_COMPOSER").unwrap();
+    std::fs::write(app_home.join("mods/coach-lookup/main.js"), "// OLD_LOOKUP").unwrap();
+    std::fs::write(
+        app_home.join("layouts/main.json"),
+        sample_main_layout("v0.1.21-after-brew-upgrade"),
+    )
+    .unwrap();
+    let mut older_state = state1.clone();
+    older_state["synced_coach_version"] = serde_json::Value::String("0.0.9".to_string());
+    std::fs::write(
+        coach_home.join("state.json"),
+        serde_json::to_string_pretty(&older_state).unwrap(),
+    )
+    .unwrap();
+
+    // Invoking the stable HOST_BIN recorded in install.js MUST still work after Cellar 0.1.0 is gone,
+    // and MUST automatically sync mods + unedited layout!
+    let ensure1 = Command::new(&host_bin)
+        .args(["ensure", "--idle-grace-ms", "250"])
+        .env("HERDR_APP_HOME", &app_home)
+        .env("HERDR_COACH_HOME", &coach_home)
+        .env("HERDR_APP_BIN", &fake_herdr)
+        .env("HERDR_COACH_DISABLE_UPDATE_CHECK", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        ensure1.status.success(),
+        "ensure via stable HOST_BIN after brew upgrade failed: {}",
+        String::from_utf8_lossy(&ensure1.stderr)
+    );
+
+    assert_eq!(
+        std::fs::read(app_home.join("mods/coach-composer/main.js")).unwrap(),
+        COACH_COMPOSER_MAIN_JS,
+        "binary upgrade auto-sync must refresh coach-composer/main.js"
+    );
+    assert_eq!(
+        std::fs::read(app_home.join("mods/coach-lookup/main.js")).unwrap(),
+        COACH_LOOKUP_MAIN_JS,
+        "binary upgrade auto-sync must refresh coach-lookup/main.js"
+    );
+    let refreshed_js = parse_install_js(
+        &std::fs::read_to_string(app_home.join("mods/coach-composer/install.js")).unwrap(),
+    );
+    assert!(
+        !refreshed_js.host_bin.as_deref().unwrap_or("").contains("/Cellar/"),
+        "auto-synced install.js must keep stable Homebrew symlink: {:?}",
+        refreshed_js.host_bin
+    );
+    assert!(
+        std::fs::read_to_string(app_home.join("layouts/main-coach.json"))
+            .unwrap()
+            .contains("v0.1.21-after-brew-upgrade"),
+        "unedited main-coach.json must be regenerated on binary upgrade auto-sync"
+    );
+    let state2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(coach_home.join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state2["synced_coach_version"].as_str(), Some(DAEMON_VERSION));
+    assert_ne!(state2["sync_needed"].as_bool(), Some(true));
+
+    // Wait for first daemon to exit on idle grace
+    let runtime_path = coach_home.join("runtime.json");
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    while runtime_path.exists() && Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // 3. Binary upgrade when user manually edited main-coach.json ->
+    //    refreshes mods, PRESERVES edited main-coach.json, and emits "Herdr updated — sync needed" badge!
+    let custom_layout = r#"{"id":"root","custom_user_layout":true,"children":[]}"#;
+    std::fs::write(app_home.join("layouts/main-coach.json"), custom_layout).unwrap();
+    std::fs::write(app_home.join("mods/coach-composer/main.js"), "// OLD_COMPOSER_2").unwrap();
+    let mut older_state2 = state2.clone();
+    older_state2["synced_coach_version"] = serde_json::Value::String("0.0.9".to_string());
+    std::fs::write(
+        coach_home.join("state.json"),
+        serde_json::to_string_pretty(&older_state2).unwrap(),
+    )
+    .unwrap();
+
+    let ensure2 = Command::new(&host_bin)
+        .args(["ensure", "--idle-grace-ms", "250"])
+        .env("HERDR_APP_HOME", &app_home)
+        .env("HERDR_COACH_HOME", &coach_home)
+        .env("HERDR_APP_BIN", &fake_herdr)
+        .env("HERDR_COACH_DISABLE_UPDATE_CHECK", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(ensure2.status.success());
+
+    assert_eq!(
+        std::fs::read(app_home.join("mods/coach-composer/main.js")).unwrap(),
+        COACH_COMPOSER_MAIN_JS,
+        "binary upgrade must still refresh embedded mods when main-coach is edited"
+    );
+    assert_eq!(
+        std::fs::read_to_string(app_home.join("layouts/main-coach.json")).unwrap(),
+        custom_layout,
+        "binary upgrade auto-sync must preserve manually edited main-coach.json"
+    );
+    let info2: serde_json::Value = serde_json::from_slice(&ensure2.stdout).unwrap();
+    let port2 = info2["port"].as_u64().unwrap() as u16;
+    let token2 = info2["token"].as_str().unwrap().to_string();
+    {
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port2}"))
+            .await
+            .unwrap();
+        let auth = serde_json::to_string(&ClientFrame::Auth {
+            token: token2,
+            protocol_version: PROTOCOL_VERSION,
+            client: "coach-composer".into(),
+        })
+        .unwrap();
+        ws.send(Message::Text(auth.into())).await.unwrap();
+        let frame: ServerFrame =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        match frame {
+            ServerFrame::AuthOk { status, .. } => {
+                assert!(
+                    status
+                        .badges
+                        .contains(&"Herdr updated — sync needed".to_string()),
+                    "edited main-coach on binary upgrade must emit sync-needed badge: {:?}",
+                    status.badges
+                );
+            }
+            other => panic!("expected AuthOk, got {other:?}"),
+        }
+        let _ = ws.close(None).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn warm_ensure_does_not_invoke_herdr_app_version() {
+    let sandbox = TempDir::new().unwrap();
+    let app_home = sandbox.path().join("herdr-app");
+    let coach_home = sandbox.path().join("herdr-coach");
+    let bin_dir = sandbox.path().join("fake-bin");
+    std::fs::create_dir_all(app_home.join("layouts")).unwrap();
+    std::fs::create_dir_all(&coach_home).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    std::fs::write(
+        coach_home.join("config.toml"),
+        "[coach]\nbackend = \"ollama\"\n",
+    )
+    .unwrap();
+    std::fs::write(app_home.join("layouts/main.json"), sample_main_layout("v0.1.21")).unwrap();
+    let version_log = sandbox.path().join("version-calls.log");
+    let fake_herdr = write_fake_herdr_app(
+        &bin_dir,
+        "herdr-app",
+        &format!(
+            "case \"$1\" in\n  --version) echo called >> \"{}\"; echo \"herdr-app 0.1.21\"; exit 0 ;;\n  check) exit 0 ;;\n  *) exit 1 ;;\nesac",
+            version_log.display()
+        ),
+    );
+
+    let install_out = Command::new(bin_path())
+        .args(["install", "--no-keys"])
+        .env("HERDR_APP_HOME", &app_home)
+        .env("HERDR_COACH_HOME", &coach_home)
+        .env("HERDR_APP_BIN", &fake_herdr)
+        .output()
+        .unwrap();
+    assert!(install_out.status.success());
+
+    // Cold ensure boots the daemon
+    let cold_out = Command::new(bin_path())
+        .args(["ensure", "--idle-grace-ms", "1500"])
+        .env("HERDR_APP_HOME", &app_home)
+        .env("HERDR_COACH_HOME", &coach_home)
+        .env("HERDR_APP_BIN", &fake_herdr)
+        .env("HERDR_COACH_DISABLE_UPDATE_CHECK", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(cold_out.status.success());
+
+    // Clear log, then invoke warm ensure 3 times -> MUST make 0 calls to `herdr-app --version`!
+    std::fs::write(&version_log, "").unwrap();
+    for _ in 0..3 {
+        let warm_out = Command::new(bin_path())
+            .args(["ensure", "--idle-grace-ms", "1500"])
+            .env("HERDR_APP_HOME", &app_home)
+            .env("HERDR_COACH_HOME", &coach_home)
+            .env("HERDR_APP_BIN", &fake_herdr)
+            .env("HERDR_COACH_DISABLE_UPDATE_CHECK", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(warm_out.status.success());
+    }
+
+    let warm_calls = std::fs::read_to_string(&version_log).unwrap();
+    assert!(
+        warm_calls.trim().is_empty(),
+        "warm ensure must NOT synchronously invoke `herdr-app --version`, saw:\n{warm_calls}"
+    );
+
+    let _ = herdr_coach::daemon::stop_running_daemon(&coach_home).await;
 }
 
 

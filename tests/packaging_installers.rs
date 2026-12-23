@@ -557,6 +557,9 @@ fn github_actions_workflows_satisfy_ci_release_and_herdr_drift_contracts() {
     assert!(ci.contains("npm --prefix mods test"));
     assert!(ci.contains("cargo clippy"));
     assert!(ci.contains("herdr-app check"));
+    assert!(ci.contains("herdr-coach doctor"));
+    assert!(ci.contains("main-coach.bak-"));
+    assert!(ci.contains("runner.os == 'Linux'"));
 
     // 2. Release tag workflow + 3 targets + SHA256SUMS + attestations + Homebrew tap
     assert!(release.contains("v*.*.*"));

@@ -1,23 +1,10 @@
+use crate::engine::protection::contains_cjk;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewriteSegment {
     pub text: String,
     pub changed: bool,
-}
-
-fn contains_cjk(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c as u32,
-            0x3400..=0x4DBF
-                | 0x4E00..=0x9FFF
-                | 0xF900..=0xFAFF
-                | 0x20000..=0x2A6DF
-                | 0x3000..=0x303F
-                | 0xFF00..=0xFFEF
-        )
-    })
 }
 
 fn is_word_char(c: char) -> bool {

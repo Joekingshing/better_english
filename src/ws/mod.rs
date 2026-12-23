@@ -7,7 +7,9 @@ use crate::config::coach_config::{
 use crate::config::secrets::secrets_path;
 use crate::config::state::{PersistedState, UiState};
 use crate::config::watcher::{spawn_config_watcher, DEFAULT_RELOAD_DEBOUNCE};
-use crate::daemon::update_check::{check_latest_release_if_due, compute_lifecycle_badges};
+use crate::daemon::update_check::{
+    check_latest_release_if_due_with_options, compute_lifecycle_badges, UpdateCheckSchedule,
+};
 use crate::engine::lookup::LookupInput;
 use crate::engine::resilience::{
     format_rail_fix_detail, now_epoch_ms, DEFAULT_RATE_LIMIT_COOLDOWN_MS,
@@ -198,6 +200,7 @@ impl SharedHub {
         let disk = PersistedState::load(&self.coach_home);
         let mut state = self.state.lock().expect("state lock poisoned");
         state.synced_herdr_version = disk.synced_herdr_version;
+        state.synced_coach_version = disk.synced_coach_version;
         state.main_coach_hash = disk.main_coach_hash;
         state.sync_needed = disk.sync_needed;
         if disk.last_update_check_at.is_some() {
@@ -239,6 +242,7 @@ impl SharedHub {
             // Preserve externally-written metadata fields (e.g. from `sync`/`ensure`) on disk.
             let disk = PersistedState::load(&self.coach_home);
             state.synced_herdr_version = disk.synced_herdr_version;
+            state.synced_coach_version = disk.synced_coach_version;
             state.main_coach_hash = disk.main_coach_hash;
             state.sync_needed = disk.sync_needed;
             if disk.last_update_check_at.is_some() {
@@ -426,6 +430,24 @@ impl SharedHub {
         let _ = self.broadcast_tx.send(ServerFrame::from_status(&updated));
     }
 
+    /// Resets any open provider circuit breaker (invoked by `herdr-coach doctor`) and
+    /// broadcasts `status.update` when recovering from an open-breaker `Error` state.
+    fn reset_circuit_breaker(&self) -> bool {
+        let was_open = self.current_engine().reset_circuit_breaker();
+        if was_open {
+            let updated = {
+                let mut status = self.status.lock().expect("status lock poisoned");
+                if status.config_warning.is_none() && status.health == DaemonHealth::Error {
+                    status.health = DaemonHealth::Ready;
+                    status.detail = None;
+                }
+                status.clone()
+            };
+            let _ = self.broadcast_tx.send(ServerFrame::from_status(&updated));
+        }
+        was_open
+    }
+
     /// Handles `backend.switch`: validates target backend, updates `[coach].backend` via
     /// comment-preserving `toml_edit`, swaps the live provider, and broadcasts `status.update`.
     /// On validation error, leaves `config.toml` and active provider untouched and returns
@@ -481,16 +503,16 @@ impl Drop for AbortOnDrop {
 
 impl RunningWsServer {
     pub async fn start(config: WsServerConfig) -> Result<Self> {
-        Self::start_with_update_check(config, false).await
+        Self::start_with_update_schedule(config, None).await
     }
 
     pub async fn start_daemon(config: WsServerConfig) -> Result<Self> {
-        Self::start_with_update_check(config, true).await
+        Self::start_with_update_schedule(config, Some(UpdateCheckSchedule::default())).await
     }
 
-    async fn start_with_update_check(
+    pub async fn start_with_update_schedule(
         config: WsServerConfig,
-        enable_update_check: bool,
+        update_schedule: Option<UpdateCheckSchedule>,
     ) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
@@ -508,16 +530,36 @@ impl RunningWsServer {
             initial_engine.warm_up().await;
         }));
 
-        // Passive daily (<= 1 / 24h) GitHub Releases check for update-available rail badge
+        // Periodic passive daily (<= 1 / 24h) GitHub Releases check for update-available rail badge
         // (enabled in the real Companion Daemon; disabled in hermetic in-process WS tests).
-        if enable_update_check {
+        if let Some(schedule) = update_schedule {
             let update_hub = Arc::clone(&hub);
             let update_coach_home = config.coach_home.clone();
+            let mut update_shutdown_rx = shutdown_rx.clone();
             background_tasks.push(tokio::spawn(async move {
-                if let Some(updated_state) =
-                    check_latest_release_if_due(&update_coach_home, DAEMON_VERSION).await
-                {
-                    update_hub.apply_update_check_result(updated_state);
+                let mut ticker = tokio::time::interval(schedule.poll_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = update_shutdown_rx.changed() => {
+                            if changed.is_err() || *update_shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            if let Some(updated_state) = check_latest_release_if_due_with_options(
+                                &update_coach_home,
+                                DAEMON_VERSION,
+                                schedule.min_interval_secs,
+                                schedule.releases_api_url.as_deref(),
+                            )
+                            .await
+                            {
+                                update_hub.apply_update_check_result(updated_state);
+                            }
+                        }
+                    }
                 }
             }));
         }
@@ -846,6 +888,18 @@ async fn handle_connection(stream: TcpStream, hub: Arc<SharedHub>) {
                                                 break;
                                             }
                                         }
+                                    }
+                                }
+                                ClientFrame::ProviderResetCircuitBreaker => {
+                                    let was_open = hub.reset_circuit_breaker();
+                                    if send_frame(
+                                        &mut sink,
+                                        &ServerFrame::ProviderCircuitBreakerReset { was_open },
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
                                     }
                                 }
                                 ClientFrame::Auth { .. } => {}

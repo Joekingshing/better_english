@@ -5,6 +5,7 @@ import type {
   WindowMouseUpEvent,
 } from "../../shared/herdr-host";
 import {
+  DEFAULT_LOOKUP_CONFIG,
   LOOKUP_DEFAULT_MAX_CHARS,
   LOOKUP_DEFAULT_MAX_LINES,
   LOOKUP_DEFAULT_SETTLE_MS,
@@ -56,13 +57,6 @@ interface ActiveLookupMeta {
   anchor: LookupAnchor;
 }
 
-const DEFAULT_LOOKUP_CONFIG: LookupConfig = {
-  settle_ms: LOOKUP_DEFAULT_SETTLE_MS,
-  max_chars: LOOKUP_DEFAULT_MAX_CHARS,
-  max_lines: LOOKUP_DEFAULT_MAX_LINES,
-  enable_non_agent_panes: true,
-};
-
 export class SelectionLookupController {
   private readonly host: HerdrHost;
   private readonly bridge: LookupBridge;
@@ -101,6 +95,8 @@ export class SelectionLookupController {
     lookup_paused: boolean;
     lookup_suppressed_until_ms?: number | null;
     lookup_config?: LookupConfig | null;
+    detail?: string | null;
+    failure_class?: "setup_required" | "auth_failed" | null;
   }): void {
     if (status.lookup_config) {
       this.config = {
@@ -132,6 +128,17 @@ export class SelectionLookupController {
       this.clearErrorSuppression();
     }
     this.lastBackendKey = backendKey;
+
+    if (
+      status.failure_class === "setup_required" ||
+      status.failure_class === "auth_failed"
+    ) {
+      this.suppressForPersistentFailure(
+        status.failure_class,
+        status.detail ?? "Coach Backend unavailable",
+        "",
+      );
+    }
 
     if (status.health === "ready") {
       this.suppressedByFailure = false;
@@ -282,7 +289,9 @@ export class SelectionLookupController {
           return true;
         }
         this.activeReqId = 0;
-        this.clearErrorSuppression();
+        if (!frame.cached) {
+          this.clearErrorSuppression();
+        }
         this.publishState({
           ...this.sharedState,
           phase: "done",
@@ -558,17 +567,7 @@ export class SelectionLookupController {
     switch (errorClass) {
       case "setup_required":
       case "auth_failed": {
-        this.suppressedByFailure = true;
-        this.dismiss(errorClass);
-        if (!this.failureToastShown) {
-          this.failureToastShown = true;
-          this.host.notifyToast({
-            title: "Selection Lookup paused",
-            body: hint ? `${message} — ${hint}` : message,
-            level: "warning",
-            timeout: 5000,
-          });
-        }
+        this.suppressForPersistentFailure(errorClass, message, hint);
         break;
       }
       case "quota_or_rate_limited": {
@@ -592,6 +591,24 @@ export class SelectionLookupController {
         }
         break;
       }
+    }
+  }
+
+  private suppressForPersistentFailure(
+    reason: "setup_required" | "auth_failed",
+    message: string,
+    hint: string,
+  ): void {
+    this.suppressedByFailure = true;
+    this.dismiss(reason);
+    if (!this.failureToastShown) {
+      this.failureToastShown = true;
+      this.host.notifyToast({
+        title: "Selection Lookup paused",
+        body: hint ? `${message} — ${hint}` : message,
+        level: "warning",
+        timeout: 5000,
+      });
     }
   }
 

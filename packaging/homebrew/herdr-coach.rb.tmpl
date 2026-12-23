@@ -23,8 +23,9 @@ class HerdrCoach < Formula
         # Or leave ~/.config/herdr-app/keys.json untouched:
         herdr-coach install --no-keys
 
-      After `brew upgrade herdr-coach`, refresh installed mods:
-        herdr-coach sync
+      After `brew upgrade herdr-coach`, installed mods and unedited `main-coach`
+      auto-sync on the next Herdr start (or run `herdr-coach sync` immediately
+      if Herdr is already running).
 
       Verify health and Coach Backend configuration:
         herdr-coach doctor

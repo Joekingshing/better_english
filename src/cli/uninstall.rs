@@ -47,13 +47,7 @@ pub fn remove_dir_from_windows_path(path_env: &str, target_dir: &str) -> Option<
     }
 }
 
-/// Resolves the script-installed binary path for cleanup during uninstall.
-/// Respects `HERDR_COACH_INSTALL_BIN` override (used by sandboxed tests).
-pub fn resolve_script_install_binary() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("HERDR_COACH_INSTALL_BIN").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(explicit));
-    }
-
+fn default_script_install_binary() -> Option<PathBuf> {
     #[cfg(unix)]
     {
         let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
@@ -75,6 +69,53 @@ pub fn resolve_script_install_binary() -> Option<PathBuf> {
     {
         None
     }
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| {
+            crate::herdr::install_js::strip_windows_verbatim(&p.to_string_lossy())
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+        };
+        norm(a) == norm(b)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Resolves the script-installed binary path for cleanup during uninstall.
+/// Only removes a script-installed binary (and Windows user `PATH`) when either:
+/// - `HERDR_COACH_INSTALL_BIN` is explicitly set (sandboxed tests / CI), OR
+/// - `current_exe` matches the default script-install location (`~/.local/bin/herdr-coach`
+///   or `%LOCALAPPDATA%\Programs\herdr-coach\herdr-coach.exe`) and is not a Homebrew install.
+///
+/// This ensures sandboxed cargo runs and Homebrew uninstalls never touch an unrelated host binary.
+pub fn resolve_script_install_binary_for_exe(current_exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("HERDR_COACH_INSTALL_BIN").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+
+    let exe = current_exe?;
+    if is_homebrew_install(exe) {
+        return None;
+    }
+    let default_bin = default_script_install_binary()?;
+    paths_match(exe, &default_bin).then_some(default_bin)
+}
+
+pub fn resolve_script_install_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    resolve_script_install_binary_for_exe(exe.as_deref())
 }
 
 pub fn cmd_uninstall(purge: bool, yes: bool) -> Result<()> {
@@ -149,13 +190,14 @@ pub fn cmd_uninstall(purge: bool, yes: bool) -> Result<()> {
         );
     }
 
-    // 6. Remove script-installed binary and Windows user PATH entry (advise Homebrew otherwise).
+    // 6. Remove script-installed binary and Windows user PATH entry ONLY when running from
+    //    the script-installed binary itself (or explicitly overridden via HERDR_COACH_INSTALL_BIN).
     if current_exe.as_deref().is_some_and(is_homebrew_install) {
         println!(
             "Note: herdr-coach is installed via Homebrew; run `brew uninstall herdr-coach` to remove the binary."
         );
     }
-    if let Some(script_bin) = resolve_script_install_binary() {
+    if let Some(script_bin) = resolve_script_install_binary_for_exe(current_exe.as_deref()) {
         cleanup_script_install(&script_bin)?;
     }
 
@@ -173,6 +215,7 @@ pub fn cmd_uninstall(purge: bool, yes: bool) -> Result<()> {
             let mut updated_state = PersistedState::load(&coach_home);
             updated_state.main_coach_hash = None;
             updated_state.synced_herdr_version = None;
+            updated_state.synced_coach_version = None;
             updated_state.sync_needed = false;
             let _ = updated_state.save(&coach_home);
         }

@@ -7,18 +7,20 @@ const TRIVIAL_CONFIRMATIONS: &[&str] = &[
     "y", "yes", "n", "no", "ok", "okay", "k", "done", "lgtm", "continue", "proceed",
 ];
 
+pub fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x3000..=0x303F
+            | 0xFF00..=0xFFEF
+    )
+}
+
 pub fn contains_cjk(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c as u32,
-            0x3400..=0x4DBF
-                | 0x4E00..=0x9FFF
-                | 0xF900..=0xFAFF
-                | 0x20000..=0x2A6DF
-                | 0x3000..=0x303F
-                | 0xFF00..=0xFFEF
-        )
-    })
+    s.chars().any(is_cjk_char)
 }
 
 /// Returns `true` when `draft` has no prose to coach and should short-circuit
@@ -906,18 +908,6 @@ pub fn restore_tier2_blocks(rewrite: &str, blocks: &[MaskedBlock]) -> Tier2Resto
 // ============================================================================
 // Tier 3: Inline Token Extraction & Verification (Zero Extra Backend Turns)
 // ============================================================================
-
-fn is_cjk_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xF900..=0xFAFF
-            | 0x20000..=0x2A6DF
-            | 0x3000..=0x303F
-            | 0xFF00..=0xFFEF
-    )
-}
 
 fn is_token_delimiter(c: char) -> bool {
     c.is_whitespace()

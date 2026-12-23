@@ -2333,4 +2333,271 @@ async fn fake_agy_fault_injection_covers_all_4_classes_timeouts_and_zero_quota_l
     }
 }
 
+#[tokio::test]
+async fn shared_retry_budget_caps_acp_crash_plus_tier2_placeholder_repair_at_one_silent_retry() {
+    // Regression test for ADR-0004: automatic silent retries across CoachEngine + AntigravityAcpAdapter
+    // are strictly bounded to 1 total silent retry per user request.
+    // Spawn 1 crashes before first token (consuming the single retry slot); Spawn 2 returns valid
+    // JSON that omits `{{CODE_0}}`. CoachEngine must NOT issue a 2nd silent retry for Tier-2 repair
+    // (total session/prompt RPCs == 2, never 3) and must deterministically restore the code block.
+    let sandbox = TempDir::new().unwrap();
+    let coach_home = sandbox.path().join("coach-home");
+    std::fs::create_dir_all(&coach_home).unwrap();
+    let fake = FakeAgyFixture::install(
+        sandbox.path(),
+        serde_json::json!({
+            "mode": "normal",
+            "crash_before_first_chunk_spawns": 1,
+            "chunks": [
+                r#"{"status":"rewrite","rewrite":"Please fix the bug cleanly.","chips":[],"notes":[]}"#
+            ]
+        }),
+    );
+    std::fs::write(
+        coach_home.join("config.toml"),
+        format!(
+            "[coach]\nbackend = \"antigravity\"\n\n[timeouts]\nwarmup_ms = 5000\nttft_ms = 5000\nchunk_idle_ms = 5000\ntotal_ms = 10000\n\n[backends.antigravity]\nbinary_path = {}\n",
+            serde_json::to_string(&fake.bin_path.to_string_lossy().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let server = RunningWsServer::start(WsServerConfig {
+        token: test_token(),
+        coach_home,
+        auth_timeout: Duration::from_secs(5),
+        idle_grace: Duration::from_secs(10),
+    })
+    .await
+    .unwrap();
+
+    let (mut ws, init_status) = connect_and_auth_with_status(server.addr).await;
+    if init_status.health != DaemonHealth::Ready {
+        loop {
+            if let ServerFrame::StatusUpdate {
+                health: DaemonHealth::Ready,
+                ..
+            } = next_server_frame(&mut ws).await
+            {
+                break;
+            }
+        }
+    }
+
+    let draft = "please fix bug in this code:\n```rust\nfn main() { println!(\"hi\"); }\n```";
+    match run_coach_until_done(&mut ws, 99, draft, false).await {
+        ServerFrame::CoachDone {
+            final_rewrite,
+            token_warnings,
+            ..
+        } => {
+            assert!(
+                final_rewrite.contains("fn main() { println!(\"hi\"); }"),
+                "omitted Tier-2 block must still be deterministically restored: {final_rewrite}"
+            );
+            assert!(
+                !token_warnings.is_empty(),
+                "deterministic restoration of omitted Tier-2 block should emit a warning"
+            );
+        }
+        other => panic!(
+            "expected CoachDone after 1 crash retry + deterministic Tier-2 fallback, got {other:?}"
+        ),
+    }
+
+    assert_eq!(
+        fake.prompt_rpc_count(),
+        2,
+        "total attempts across ACP crash retry + Tier-2 placeholder repair must be capped at 1 silent retry (2 total session/prompt RPCs)"
+    );
+
+    let _ = server.shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server.handle).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_resets_open_acp_circuit_breaker_on_live_daemon() {
+    use herdr_coach::daemon::runtime::{now_unix_secs, write_runtime_private, RuntimeInfo};
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = TempDir::new().unwrap();
+    let app_home = sandbox.path().join("herdr-app");
+    let coach_home = sandbox.path().join("herdr-coach");
+    let fake_bin_dir = sandbox.path().join("fake-bin");
+    std::fs::create_dir_all(app_home.join("layouts")).unwrap();
+    std::fs::create_dir_all(&coach_home).unwrap();
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+
+    std::fs::write(
+        app_home.join("layouts/main.json"),
+        r#"{"id":"root","type":"row","children":[{"id":"main","type":"block","content":{"tab":"active"}}]}"#,
+    )
+    .unwrap();
+    let fake_herdr = fake_bin_dir.join("herdr-app");
+    std::fs::write(
+        &fake_herdr,
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"herdr-app 0.1.21\"; exit 0 ;;\n  check) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let coach_bin = PathBuf::from(env!("CARGO_BIN_EXE_herdr-coach"));
+    let install_out = Command::new(&coach_bin)
+        .args(["install", "--no-keys"])
+        .env("HERDR_APP_HOME", &app_home)
+        .env("HERDR_COACH_HOME", &coach_home)
+        .env("HERDR_APP_BIN", &fake_herdr)
+        .output()
+        .expect("run install");
+    assert!(install_out.status.success());
+
+    // First 3 spawns crash pre-first-token to trip the ACP circuit breaker; spawn 4 succeeds.
+    let fake = FakeAgyFixture::install(
+        sandbox.path(),
+        serde_json::json!({
+            "mode": "normal",
+            "crash_before_first_chunk_spawns": 3
+        }),
+    );
+    std::fs::write(
+        coach_home.join("config.toml"),
+        format!(
+            "[coach]\nbackend = \"antigravity\"\n\n[timeouts]\nwarmup_ms = 5000\nttft_ms = 5000\nchunk_idle_ms = 5000\ntotal_ms = 10000\n\n[backends.antigravity]\nbinary_path = {}\n",
+            serde_json::to_string(&fake.bin_path.to_string_lossy().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let server = RunningWsServer::start(WsServerConfig {
+        token: test_token(),
+        coach_home: coach_home.clone(),
+        auth_timeout: Duration::from_secs(5),
+        idle_grace: Duration::from_secs(30),
+    })
+    .await
+    .unwrap();
+
+    write_runtime_private(
+        &coach_home,
+        &RuntimeInfo {
+            pid: std::process::id(),
+            port: server.addr.port(),
+            token: test_token(),
+            protocol_version: PROTOCOL_VERSION,
+            started_at: now_unix_secs(),
+            daemon_version: None,
+        },
+    )
+    .unwrap();
+
+    let (mut ws, init_status) = connect_and_auth_with_status(server.addr).await;
+    if init_status.health != DaemonHealth::Ready {
+        loop {
+            if let ServerFrame::StatusUpdate {
+                health: DaemonHealth::Ready,
+                ..
+            } = next_server_frame(&mut ws).await
+            {
+                break;
+            }
+        }
+    }
+
+    // Turn 1: crashes on spawn 1 (retried) and spawn 2 -> 2 crashes recorded
+    match run_coach_until_done(&mut ws, 101, "trip breaker 1", false).await {
+        ServerFrame::RequestError {
+            error_class: ErrorClass::TransientOrProcessError,
+            ..
+        } => {}
+        other => panic!("expected crash error on turn 1, got {other:?}"),
+    }
+    // Turn 2: crashes on spawn 3 -> 3rd crash trips the circuit breaker!
+    match run_coach_until_done(&mut ws, 102, "trip breaker 2", false).await {
+        ServerFrame::RequestError { message, .. } => {
+            assert!(
+                message.to_lowercase().contains("circuit breaker"),
+                "expected circuit breaker open error, got: {message}"
+            );
+        }
+        other => panic!("expected circuit breaker open error on turn 2, got {other:?}"),
+    }
+    // Confirm turn 3 is rejected immediately without spawning while breaker is open
+    assert_eq!(fake.spawn_count(), 3);
+    match run_coach_until_done(&mut ws, 103, "blocked while open", false).await {
+        ServerFrame::RequestError { message, .. } => {
+            assert!(message.to_lowercase().contains("circuit breaker"));
+        }
+        other => panic!("expected circuit breaker open rejection, got {other:?}"),
+    }
+    assert_eq!(fake.spawn_count(), 3);
+
+    // Run `herdr-coach doctor` against the live daemon: must reset the open circuit breaker!
+    let doc_out = tokio::task::spawn_blocking({
+        let coach_bin = coach_bin.clone();
+        let app_home = app_home.clone();
+        let coach_home = coach_home.clone();
+        let fake_herdr = fake_herdr.clone();
+        move || {
+            Command::new(&coach_bin)
+                .args(["doctor"])
+                .env("HERDR_APP_HOME", &app_home)
+                .env("HERDR_COACH_HOME", &coach_home)
+                .env("HERDR_APP_BIN", &fake_herdr)
+                .output()
+                .expect("run doctor")
+        }
+    })
+    .await
+    .unwrap();
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    let doc_stderr = String::from_utf8_lossy(&doc_out.stderr);
+    assert!(
+        doc_out.status.success(),
+        "doctor should pass and reset breaker:\nstdout={doc_stdout}\nstderr={doc_stderr}"
+    );
+    assert!(
+        doc_stdout.to_lowercase().contains("circuit breaker"),
+        "doctor output must report resetting the open ACP circuit breaker, got:\n{doc_stdout}"
+    );
+
+    // Connected WS client must receive Ready status broadcast after doctor resets the breaker
+    let mut saw_ready = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
+            Ok(Some(Ok(msg))) => {
+                let frame: ServerFrame = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+                if matches!(
+                    frame,
+                    ServerFrame::StatusUpdate {
+                        health: DaemonHealth::Ready,
+                        ..
+                    }
+                ) {
+                    saw_ready = true;
+                    break;
+                }
+            }
+            _ => continue,
+        }
+    }
+    assert!(
+        saw_ready,
+        "resetting open circuit breaker via doctor must broadcast Ready status.update"
+    );
+
+    // Subsequent ordinary request (bypass_cache: false) MUST now succeed on spawn 4!
+    match run_coach_until_done(&mut ws, 104, "recovered after doctor", false).await {
+        ServerFrame::CoachDone { final_rewrite, .. } => {
+            assert_eq!(final_rewrite, "Refactor the reconnection logic cleanly.");
+        }
+        other => panic!("expected CoachDone after doctor reset breaker, got {other:?}"),
+    }
+    assert_eq!(fake.spawn_count(), 4);
+
+    let _ = server.shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server.handle).await;
+}
+
 

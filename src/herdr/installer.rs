@@ -1,19 +1,89 @@
 use crate::assets::{
     COACH_COMPOSER_MAIN_JS, COACH_COMPOSER_MOD_JSON, COACH_LOOKUP_MAIN_JS, COACH_LOOKUP_MOD_JSON,
+    DAEMON_VERSION,
 };
 use crate::config::state::PersistedState;
 use crate::herdr::install_js::render_install_js;
 use crate::herdr::layout::{clone_main_to_main_coach, sha256_hex};
 use crate::herdr::{now_backup_timestamp, HerdrAppRunner};
 use anyhow::{anyhow, Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
     pub app_home: PathBuf,
     pub coach_home: PathBuf,
     pub binary_path: PathBuf,
-    pub no_keys: bool,
+}
+
+/// Resolves `binary_path` to an absolute path WITHOUT canonicalizing through stable
+/// symlinks (such as Homebrew's `/opt/homebrew/bin/herdr-coach` or `/usr/local/bin/herdr-coach`).
+/// If `binary_path` already points into a versioned Homebrew Cellar path
+/// (`<prefix>/Cellar/herdr-coach/<ver>/bin/<exe>`), maps it back to the stable
+/// `<prefix>/bin/<exe>` (or `<prefix>/opt/herdr-coach/bin/<exe>`) symlink when present.
+pub fn resolve_stable_binary_path(binary_path: &Path) -> PathBuf {
+    let abs = if binary_path.is_absolute() {
+        binary_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(binary_path))
+            .unwrap_or_else(|_| binary_path.to_path_buf())
+    };
+
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    let raw = normalized.to_string_lossy().replace('\\', "/");
+    let candidate = if let Some((prefix, _)) = raw.split_once("/Cellar/herdr-coach/") {
+        if !prefix.is_empty() {
+            let exe_name = normalized
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("herdr-coach");
+            let prefix_path = PathBuf::from(prefix);
+            let stable_bin = prefix_path.join("bin").join(exe_name);
+            if stable_bin.symlink_metadata().is_ok() {
+                stable_bin
+            } else {
+                let opt_bin = prefix_path
+                    .join("opt")
+                    .join("herdr-coach")
+                    .join("bin")
+                    .join(exe_name);
+                if opt_bin.symlink_metadata().is_ok() {
+                    opt_bin
+                } else {
+                    normalized
+                }
+            }
+        } else {
+            normalized
+        }
+    } else {
+        normalized
+    };
+
+    // Canonicalize the parent directory only when doing so does not traverse into a versioned
+    // Homebrew `/Cellar/` directory (e.g. normalizes `/var` -> `/private/var` on macOS while
+    // preserving both `/opt/homebrew/bin/herdr-coach` and `/opt/homebrew/opt/herdr-coach/bin/...`).
+    if let (Some(parent), Some(file_name)) = (candidate.parent(), candidate.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let canon_str = canon_parent.to_string_lossy().replace('\\', "/");
+            if !canon_str.contains("/Cellar/") {
+                return canon_parent.join(file_name);
+            }
+        }
+    }
+
+    candidate
 }
 
 #[derive(Debug, Clone)]
@@ -248,9 +318,8 @@ where
         .with_context(|| format!("read {}", main_layout_path.display()))?;
     let (main_coach_json, main_coach_hash) = clone_main_to_main_coach(&main_json)?;
 
-    let canonical_bin =
-        std::fs::canonicalize(&opts.binary_path).unwrap_or_else(|_| opts.binary_path.clone());
-    let install_js_content = render_install_js(&canonical_bin);
+    let stable_bin = resolve_stable_binary_path(&opts.binary_path);
+    let install_js_content = render_install_js(&stable_bin);
 
     let prior_state = PersistedState::load(&opts.coach_home);
     let main_coach_target = opts.app_home.join("layouts").join("main-coach.json");
@@ -344,11 +413,12 @@ where
         return Err(err);
     }
 
-    // Record synced Herdr version & generated main-coach hash in state.json
+    // Record synced Herdr version, coach binary version & generated main-coach hash in state.json
     // (never touches keys.json or config.toml).
     let synced_herdr_version = runner.herdr_version(&opts.app_home);
     let mut state = PersistedState::load(&opts.coach_home);
     state.main_coach_hash = Some(main_coach_hash.clone());
+    state.synced_coach_version = Some(DAEMON_VERSION.to_string());
     if synced_herdr_version.is_some() {
         state.synced_herdr_version = synced_herdr_version.clone();
     }
@@ -371,88 +441,156 @@ where
     })
 }
 
-/// Runs startup auto-sync check invoked by `herdr-coach ensure`:
-/// - When Herdr's version changed since `synced_herdr_version` and `main-coach.json` still
-///   matches the recorded `main_coach_hash`, silently regenerates `main-coach.json` from
-///   `layouts/main.json` via atomic staging outside `<appHome>` and updates `state.json`.
+/// Runs startup auto-sync check invoked on cold Companion Daemon startup:
+/// - When `herdr-coach` itself upgraded (`synced_coach_version != DAEMON_VERSION`) and mods are
+///   installed, silently refreshes both embedded mods and `install.js` (preserving stable Homebrew
+///   symlinks) atomically outside `<appHome>`.
+/// - When Herdr's version changed or `herdr-coach` upgraded and `main-coach.json` still matches
+///   the recorded `main_coach_hash`, silently regenerates `main-coach.json` from `layouts/main.json`
+///   and updates `state.json`.
 /// - When the user manually edited `main-coach.json` (hash mismatch), leaves `main-coach.json`
 ///   untouched and sets `state.sync_needed = true` so the Companion Daemon emits the
 ///   `"Herdr updated — sync needed"` rail badge.
-pub fn auto_sync_layout_on_ensure(
+pub fn auto_sync_on_startup(
     app_home: &Path,
     coach_home: &Path,
+    binary_path: &Path,
     runner: &dyn HerdrAppRunner,
 ) -> Result<AutoSyncOutcome> {
     let mut state = PersistedState::load(coach_home);
-    let Some(recorded_hash) = state.main_coach_hash.clone() else {
-        return Ok(AutoSyncOutcome::Skipped);
-    };
-
     let main_layout_path = app_home.join("layouts").join("main.json");
     let main_coach_path = app_home.join("layouts").join("main-coach.json");
-    if !main_layout_path.is_file() || !main_coach_path.is_file() {
+    let mods_dir = app_home.join("mods");
+    let composer_target = mods_dir.join("coach-composer");
+    let lookup_target = mods_dir.join("coach-lookup");
+    let mods_installed = composer_target.is_dir() && lookup_target.is_dir();
+
+    if !main_layout_path.is_file() || (!mods_installed && state.main_coach_hash.is_none()) {
         return Ok(AutoSyncOutcome::Skipped);
     }
 
-    let Some(current_version) = runner.herdr_version(app_home) else {
-        return Ok(AutoSyncOutcome::Skipped);
+    let coach_upgraded =
+        mods_installed && state.synced_coach_version.as_deref() != Some(DAEMON_VERSION);
+    let current_herdr_version = runner.herdr_version(app_home);
+    let herdr_upgraded = match (
+        current_herdr_version.as_deref(),
+        state.synced_herdr_version.as_deref(),
+    ) {
+        (Some(cur), Some(synced)) => cur != synced,
+        (Some(_), None) => state.main_coach_hash.is_some(),
+        _ => false,
     };
 
-    if state.synced_herdr_version.as_deref() == Some(current_version.as_str()) {
-        if state.sync_needed {
+    let layout_unedited = match (
+        state.main_coach_hash.as_deref(),
+        std::fs::read(&main_coach_path).ok(),
+    ) {
+        (Some(recorded), Some(bytes)) => sha256_hex(&bytes) == recorded,
+        _ => false,
+    };
+
+    if !coach_upgraded && !herdr_upgraded {
+        if state.sync_needed && layout_unedited {
             state.sync_needed = false;
             let _ = state.save(coach_home);
         }
         return Ok(AutoSyncOutcome::UpToDate);
     }
 
-    let existing_bytes = std::fs::read(&main_coach_path)
-        .with_context(|| format!("read {}", main_coach_path.display()))?;
-    let actual_hash = sha256_hex(&existing_bytes);
-
-    if actual_hash != recorded_hash {
-        if !state.sync_needed {
-            state.sync_needed = true;
-            state.save(coach_home)?;
-        }
-        return Ok(AutoSyncOutcome::SyncNeededBadge {
-            herdr_version: current_version,
-        });
-    }
-
-    // Unedited layout on Herdr upgrade -> regenerate main-coach.json atomically.
-    let main_json = std::fs::read_to_string(&main_layout_path)
-        .with_context(|| format!("read {}", main_layout_path.display()))?;
-    let (new_main_coach_json, new_hash) = clone_main_to_main_coach(&main_json)?;
-
+    // Stage all replacements strictly outside <appHome> so Herdr's hot-reload watcher
+    // never observes half-written mod or layout files.
     let tx = TxDir::create_outside(app_home)?;
     let stage = tx.stage();
     let backup = tx.backup();
     std::fs::create_dir_all(&stage)?;
     std::fs::create_dir_all(&backup)?;
-    let staged_layout = stage.join("main-coach.json");
-    std::fs::write(&staged_layout, &new_main_coach_json)?;
+
+    let mut new_hash: Option<String> = None;
+    if coach_upgraded {
+        let stable_bin = resolve_stable_binary_path(binary_path);
+        let install_js_content = render_install_js(&stable_bin);
+        std::fs::create_dir_all(stage.join("coach-composer"))?;
+        std::fs::create_dir_all(stage.join("coach-lookup"))?;
+        std::fs::write(stage.join("coach-composer/mod.json"), COACH_COMPOSER_MOD_JSON)?;
+        std::fs::write(stage.join("coach-composer/main.js"), COACH_COMPOSER_MAIN_JS)?;
+        std::fs::write(stage.join("coach-composer/install.js"), install_js_content)?;
+        std::fs::write(stage.join("coach-lookup/mod.json"), COACH_LOOKUP_MOD_JSON)?;
+        std::fs::write(stage.join("coach-lookup/main.js"), COACH_LOOKUP_MAIN_JS)?;
+    }
+
+    if layout_unedited && main_coach_path.is_file() {
+        let main_json = std::fs::read_to_string(&main_layout_path)
+            .with_context(|| format!("read {}", main_layout_path.display()))?;
+        let (new_main_coach_json, computed_hash) = clone_main_to_main_coach(&main_json)?;
+        std::fs::write(stage.join("main-coach.json"), &new_main_coach_json)?;
+        new_hash = Some(computed_hash);
+    }
 
     let mut committed = Vec::new();
-    if let Err(err) = swap_entry(
-        &staged_layout,
-        &main_coach_path,
-        &backup.join("main-coach.json"),
-        &mut committed,
-    ) {
+    let swap_result: Result<()> = (|| {
+        if coach_upgraded {
+            swap_entry(
+                &stage.join("coach-composer"),
+                &composer_target,
+                &backup.join("coach-composer"),
+                &mut committed,
+            )?;
+            swap_entry(
+                &stage.join("coach-lookup"),
+                &lookup_target,
+                &backup.join("coach-lookup"),
+                &mut committed,
+            )?;
+        }
+        if new_hash.is_some() {
+            swap_entry(
+                &stage.join("main-coach.json"),
+                &main_coach_path,
+                &backup.join("main-coach.json"),
+                &mut committed,
+            )?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = swap_result {
         rollback(&mut committed, None);
         return Err(err);
     }
 
-    state.synced_herdr_version = Some(current_version.clone());
-    state.main_coach_hash = Some(new_hash.clone());
-    state.sync_needed = false;
-    state.save(coach_home)?;
+    if coach_upgraded {
+        state.synced_coach_version = Some(DAEMON_VERSION.to_string());
+    }
 
-    Ok(AutoSyncOutcome::Regenerated {
-        herdr_version: current_version,
-        new_hash,
+    if let Some(hash) = new_hash {
+        if let Some(ref ver) = current_herdr_version {
+            state.synced_herdr_version = Some(ver.clone());
+        }
+        state.main_coach_hash = Some(hash.clone());
+        state.sync_needed = false;
+        state.save(coach_home)?;
+        return Ok(AutoSyncOutcome::Regenerated {
+            herdr_version: current_herdr_version.unwrap_or_default(),
+            new_hash: hash,
+        });
+    }
+
+    // Manually edited main-coach.json -> preserve it untouched and flag rail badge.
+    state.sync_needed = true;
+    state.save(coach_home)?;
+    Ok(AutoSyncOutcome::SyncNeededBadge {
+        herdr_version: current_herdr_version.unwrap_or_default(),
     })
+}
+
+/// Convenience wrapper for startup auto-sync using the current executable path.
+pub fn auto_sync_layout_on_ensure(
+    app_home: &Path,
+    coach_home: &Path,
+    runner: &dyn HerdrAppRunner,
+) -> Result<AutoSyncOutcome> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("herdr-coach"));
+    auto_sync_on_startup(app_home, coach_home, &exe, runner)
 }
 
 #[cfg(test)]
@@ -508,7 +646,6 @@ mod tests {
             app_home: app_home.clone(),
             coach_home,
             binary_path: PathBuf::from("/usr/local/bin/herdr-coach"),
-            no_keys: true,
         };
         let runner = StubRunner {
             checked: Mutex::new(Vec::new()),
@@ -547,7 +684,6 @@ mod tests {
             app_home: app_home.clone(),
             coach_home,
             binary_path: PathBuf::from("/usr/local/bin/herdr-coach"),
-            no_keys: true,
         };
         let runner = StubRunner {
             checked: Mutex::new(Vec::new()),

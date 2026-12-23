@@ -113,7 +113,7 @@ herdr-coach doctor --probe
 ## 5. Updating & Uninstalling
 
 - **Update** (script installs): `herdr-coach update` (verifies `SHA256SUMS`, atomically replaces the binary, and runs `herdr-coach sync`).
-- **Update** (Homebrew): `brew upgrade herdr-coach && herdr-coach sync`.
+- **Update** (Homebrew): `brew upgrade herdr-coach` (auto-syncs mods and unedited `main-coach` on the next Herdr start; run `herdr-coach sync` immediately if Herdr is already running).
 - **Re-sync after manual `main-coach` edits**: `herdr-coach sync` (backs up edited `main-coach.json` to `main-coach.bak-<timestamp>` before regenerating).
 - **Uninstall** (keeps `~/.config/herdr-coach/` unless `--purge` is passed):
   ```sh

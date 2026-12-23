@@ -1,5 +1,8 @@
 use crate::engine::cache::LookupCacheKey;
-use crate::engine::parser::FinalParseError;
+use crate::engine::json_stream::{
+    resolve_leading_fence, strip_markdown_fences, FinalParseError, JsonObjectAccumulator,
+    JsonStringDecoder, SkipStep, SkipValueState,
+};
 use crate::engine::prompt::{escape_xml_delimiters, PROMPT_VERSION, SYSTEM_PROMPT_V1};
 use crate::engine::resilience::{
     should_auto_retry_provider_error, sleep_backoff_cancellable, RetryBudget,
@@ -197,132 +200,12 @@ pub fn estimate_selection_lookup_max_tokens(selection: &str) -> u32 {
     (est_tokens * 2.0 + 140.0).round().clamp(180.0, 320.0) as u32
 }
 
-#[derive(Debug, Clone)]
-enum StringDecodeState {
-    Normal,
-    Escape,
-    UnicodeHex { buf: [u8; 4], len: usize },
-}
-
-#[derive(Debug, Clone)]
-struct JsonStringDecoder {
-    state: StringDecodeState,
-    pending_high_surrogate: Option<u16>,
-    out: String,
-}
-
-impl JsonStringDecoder {
-    fn new() -> Self {
-        Self {
-            state: StringDecodeState::Normal,
-            pending_high_surrogate: None,
-            out: String::new(),
-        }
-    }
-
-    fn feed(&mut self, ch: char) -> bool {
-        match &mut self.state {
-            StringDecodeState::Normal => {
-                if ch == '\\' {
-                    self.state = StringDecodeState::Escape;
-                    return false;
-                }
-                if self.pending_high_surrogate.take().is_some() {
-                    self.out.push('\u{FFFD}');
-                }
-                if ch == '"' {
-                    return true;
-                }
-                self.out.push(ch);
-                false
-            }
-            StringDecodeState::Escape => {
-                if ch == 'u' {
-                    self.state = StringDecodeState::UnicodeHex {
-                        buf: [0; 4],
-                        len: 0,
-                    };
-                    return false;
-                }
-                if self.pending_high_surrogate.take().is_some() {
-                    self.out.push('\u{FFFD}');
-                }
-                match ch {
-                    '"' => self.out.push('"'),
-                    '\\' => self.out.push('\\'),
-                    '/' => self.out.push('/'),
-                    'b' => self.out.push('\u{0008}'),
-                    'f' => self.out.push('\u{000C}'),
-                    'n' => self.out.push('\n'),
-                    'r' => self.out.push('\r'),
-                    't' => self.out.push('\t'),
-                    other => self.out.push(other),
-                }
-                self.state = StringDecodeState::Normal;
-                false
-            }
-            StringDecodeState::UnicodeHex { buf, len } => {
-                if ch.is_ascii_hexdigit() {
-                    buf[*len] = ch as u8;
-                    *len += 1;
-                    if *len == 4 {
-                        let hex = std::str::from_utf8(buf).unwrap_or("0000");
-                        let code_unit = u16::from_str_radix(hex, 16).unwrap_or(0xFFFD);
-                        self.state = StringDecodeState::Normal;
-                        self.push_utf16_unit(code_unit);
-                    }
-                    false
-                } else {
-                    if self.pending_high_surrogate.take().is_some() {
-                        self.out.push('\u{FFFD}');
-                    }
-                    self.out.push('\u{FFFD}');
-                    self.state = StringDecodeState::Normal;
-                    ch == '"'
-                }
-            }
-        }
-    }
-
-    fn push_utf16_unit(&mut self, unit: u16) {
-        if (0xD800..=0xDBFF).contains(&unit) {
-            if self.pending_high_surrogate.take().is_some() {
-                self.out.push('\u{FFFD}');
-            }
-            self.pending_high_surrogate = Some(unit);
-        } else if (0xDC00..=0xDFFF).contains(&unit) {
-            if let Some(hi) = self.pending_high_surrogate.take() {
-                let combined =
-                    0x10000 + ((((hi as u32) - 0xD800) << 10) | ((unit as u32) - 0xDC00));
-                self.out
-                    .push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
-            } else {
-                self.out.push('\u{FFFD}');
-            }
-        } else {
-            if self.pending_high_surrogate.take().is_some() {
-                self.out.push('\u{FFFD}');
-            }
-            self.out
-                .push(char::from_u32(unit as u32).unwrap_or('\u{FFFD}'));
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 enum MetaField {
     Kind,
     Headword,
     Ipa,
     Pos,
-}
-
-#[derive(Debug, Clone)]
-enum SkipValueState {
-    Start,
-    InString { escaped: bool },
-    Composite { depth: usize, in_string: bool, escaped: bool },
-    Primitive,
 }
 
 #[derive(Debug, Clone)]
@@ -337,12 +220,7 @@ enum LookupParserState {
     ReadingText(LookupTextField, JsonStringDecoder),
     ExpectGlossesArray,
     InGlossesExpectItemOrEnd,
-    InGlossObject {
-        buf: String,
-        depth: usize,
-        in_string: bool,
-        escaped: bool,
-    },
+    InGlossObject(JsonObjectAccumulator),
     SkipValue(SkipValueState),
     Done,
 }
@@ -390,7 +268,7 @@ impl IncrementalLookupParser {
         self.raw.push_str(chunk);
         let mut events = Vec::new();
 
-        if !self.resolve_leading_fence() {
+        if !resolve_leading_fence(&self.raw, &mut self.fence_resolved, &mut self.scan_pos) {
             return events;
         }
 
@@ -428,7 +306,7 @@ impl IncrementalLookupParser {
                 }
                 LookupParserState::ReadingKey(mut dec) => {
                     if dec.feed(ch) {
-                        LookupParserState::ExpectColon(dec.out)
+                        LookupParserState::ExpectColon(dec.into_string())
                     } else {
                         LookupParserState::ReadingKey(dec)
                     }
@@ -474,16 +352,16 @@ impl IncrementalLookupParser {
                     if dec.feed(ch) {
                         match field {
                             MetaField::Kind => {
-                                self.kind = match dec.out.as_str() {
+                                self.kind = match dec.as_str() {
                                     "word" => Some(LookupKind::Word),
                                     "phrase" => Some(LookupKind::Phrase),
                                     "sentence" => Some(LookupKind::Sentence),
                                     _ => None,
                                 };
                             }
-                            MetaField::Headword => self.headword = Some(dec.out),
-                            MetaField::Ipa => self.ipa = Some(dec.out),
-                            MetaField::Pos => self.pos = Some(dec.out),
+                            MetaField::Headword => self.headword = Some(dec.into_string()),
+                            MetaField::Ipa => self.ipa = Some(dec.into_string()),
+                            MetaField::Pos => self.pos = Some(dec.into_string()),
                         }
                         self.flush_meta_if_ready(false, &mut events);
                         LookupParserState::ExpectKeyOrEnd
@@ -507,7 +385,7 @@ impl IncrementalLookupParser {
                 }
                 LookupParserState::ReadingText(field, mut dec) => {
                     let closed = dec.feed(ch);
-                    self.emit_text_delta(field, &dec.out, &mut events);
+                    self.emit_text_delta(field, dec.as_str(), &mut events);
                     if closed {
                         LookupParserState::ExpectKeyOrEnd
                     } else {
@@ -530,140 +408,35 @@ impl IncrementalLookupParser {
                     } else if ch == ']' {
                         LookupParserState::ExpectKeyOrEnd
                     } else if ch == '{' {
-                        LookupParserState::InGlossObject {
-                            buf: "{".to_string(),
-                            depth: 1,
-                            in_string: false,
-                            escaped: false,
-                        }
+                        LookupParserState::InGlossObject(JsonObjectAccumulator::new())
                     } else {
                         LookupParserState::InGlossesExpectItemOrEnd
                     }
                 }
-                LookupParserState::InGlossObject {
-                    mut buf,
-                    mut depth,
-                    mut in_string,
-                    mut escaped,
-                } => {
-                    buf.push(ch);
-                    if in_string {
-                        if escaped {
-                            escaped = false;
-                        } else if ch == '\\' {
-                            escaped = true;
-                        } else if ch == '"' {
-                            in_string = false;
-                        }
-                    } else {
-                        match ch {
-                            '"' => in_string = true,
-                            '{' => depth += 1,
-                            '}' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    if self.kind == Some(LookupKind::Sentence)
-                                        && self.emitted_glosses < MAX_LOOKUP_GLOSSES
-                                    {
-                                        if let Ok(gloss) = serde_json::from_str::<LookupGloss>(&buf)
-                                        {
-                                            if !gloss.en.trim().is_empty()
-                                                && !gloss.zh.trim().is_empty()
-                                            {
-                                                self.emitted_glosses += 1;
-                                                events.push(LookupStreamEvent::Gloss(gloss));
-                                            }
-                                        }
-                                    }
-                                    self.scan_pos += ch_len;
-                                    self.state = LookupParserState::InGlossesExpectItemOrEnd;
-                                    continue;
+                LookupParserState::InGlossObject(mut acc) => {
+                    if let Some(buf) = acc.feed(ch) {
+                        if self.kind == Some(LookupKind::Sentence)
+                            && self.emitted_glosses < MAX_LOOKUP_GLOSSES
+                        {
+                            if let Ok(gloss) = serde_json::from_str::<LookupGloss>(&buf) {
+                                if !gloss.en.trim().is_empty() && !gloss.zh.trim().is_empty() {
+                                    self.emitted_glosses += 1;
+                                    events.push(LookupStreamEvent::Gloss(gloss));
                                 }
                             }
-                            _ => {}
                         }
-                    }
-                    LookupParserState::InGlossObject {
-                        buf,
-                        depth,
-                        in_string,
-                        escaped,
+                        LookupParserState::InGlossesExpectItemOrEnd
+                    } else {
+                        LookupParserState::InGlossObject(acc)
                     }
                 }
-                LookupParserState::SkipValue(skip) => match skip {
-                    SkipValueState::Start => {
-                        if ch.is_whitespace() {
-                            LookupParserState::SkipValue(SkipValueState::Start)
-                        } else if ch == '"' {
-                            LookupParserState::SkipValue(SkipValueState::InString {
-                                escaped: false,
-                            })
-                        } else if ch == '{' || ch == '[' {
-                            LookupParserState::SkipValue(SkipValueState::Composite {
-                                depth: 1,
-                                in_string: false,
-                                escaped: false,
-                            })
-                        } else {
-                            LookupParserState::SkipValue(SkipValueState::Primitive)
-                        }
-                    }
-                    SkipValueState::InString { escaped } => {
-                        if escaped {
-                            LookupParserState::SkipValue(SkipValueState::InString {
-                                escaped: false,
-                            })
-                        } else if ch == '\\' {
-                            LookupParserState::SkipValue(SkipValueState::InString { escaped: true })
-                        } else if ch == '"' {
-                            LookupParserState::ExpectKeyOrEnd
-                        } else {
-                            LookupParserState::SkipValue(SkipValueState::InString {
-                                escaped: false,
-                            })
-                        }
-                    }
-                    SkipValueState::Composite {
-                        mut depth,
-                        mut in_string,
-                        mut escaped,
+                LookupParserState::SkipValue(skip) => match skip.step(ch) {
+                    SkipStep::Continue(next) => LookupParserState::SkipValue(next),
+                    SkipStep::Done {
+                        consume: should_consume,
                     } => {
-                        if in_string {
-                            if escaped {
-                                escaped = false;
-                            } else if ch == '\\' {
-                                escaped = true;
-                            } else if ch == '"' {
-                                in_string = false;
-                            }
-                        } else {
-                            match ch {
-                                '"' => in_string = true,
-                                '{' | '[' => depth += 1,
-                                '}' | ']' => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        self.scan_pos += ch_len;
-                                        self.state = LookupParserState::ExpectKeyOrEnd;
-                                        continue;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        LookupParserState::SkipValue(SkipValueState::Composite {
-                            depth,
-                            in_string,
-                            escaped,
-                        })
-                    }
-                    SkipValueState::Primitive => {
-                        if ch == ',' || ch == '}' {
-                            consume = false;
-                            LookupParserState::ExpectKeyOrEnd
-                        } else {
-                            LookupParserState::SkipValue(SkipValueState::Primitive)
-                        }
+                        consume = should_consume;
+                        LookupParserState::ExpectKeyOrEnd
                     }
                 },
                 LookupParserState::Done => LookupParserState::Done,
@@ -675,34 +448,6 @@ impl IncrementalLookupParser {
         }
 
         events
-    }
-
-    fn resolve_leading_fence(&mut self) -> bool {
-        if self.fence_resolved {
-            return true;
-        }
-        let trimmed_offset = self
-            .raw
-            .find(|c: char| !c.is_whitespace())
-            .unwrap_or(self.raw.len());
-        let rest = &self.raw[trimmed_offset..];
-        if rest.is_empty() {
-            return false;
-        }
-        if rest.starts_with("```") {
-            if let Some(nl) = rest.find('\n') {
-                self.scan_pos = trimmed_offset + nl + 1;
-                self.fence_resolved = true;
-                return true;
-            }
-            return false;
-        }
-        if rest.len() < 3 && rest.chars().all(|c| c == '`') {
-            return false;
-        }
-        self.scan_pos = trimmed_offset;
-        self.fence_resolved = true;
-        true
     }
 
     fn flush_meta_if_ready(&mut self, force: bool, events: &mut Vec<LookupStreamEvent>) {
@@ -758,29 +503,7 @@ impl IncrementalLookupParser {
     }
 
     pub fn finish(&self) -> Result<ParsedLookupResponse, FinalParseError> {
-        let trimmed = self.raw.trim();
-        if trimmed.is_empty() {
-            return Err(FinalParseError::BlankWhitespace);
-        }
-
-        let mut body = trimmed;
-        if let Some(after_open) = body.strip_prefix("```") {
-            if let Some(nl) = after_open.find('\n') {
-                body = &after_open[nl + 1..];
-            } else {
-                return Err(FinalParseError::MalformedJson(
-                    "Incomplete Markdown code fence".to_string(),
-                ));
-            }
-        }
-        body = body.trim();
-        if let Some(before_close) = body.strip_suffix("```") {
-            body = before_close.trim();
-        }
-        if body.is_empty() {
-            return Err(FinalParseError::BlankWhitespace);
-        }
-
+        let body = strip_markdown_fences(&self.raw)?;
         let mut parsed: ParsedLookupResponse = serde_json::from_str(body)
             .map_err(|err| FinalParseError::MalformedJson(err.to_string()))?;
 
@@ -935,7 +658,7 @@ impl CoachEngine {
             identifier_split.as_deref(),
         );
         let max_tokens = estimate_selection_lookup_max_tokens(trimmed);
-        let mut retry_budget = RetryBudget::new(provider.timeouts().total_ms);
+        let retry_budget = Arc::new(RetryBudget::new(provider.timeouts().total_ms));
         let mut emitted_any_stream_frame = false;
 
         let last_error: Option<ProviderError> = loop {
@@ -952,6 +675,7 @@ impl CoachEngine {
                 json_schema_name: "selection_lookup_v1",
                 json_schema: selection_lookup_schema(),
                 total_deadline: Some(retry_budget.total_deadline()),
+                retry_budget: Some(Arc::clone(&retry_budget)),
             };
 
             let (chunk_tx, mut chunk_rx) = mpsc::channel::<String>(64);
@@ -1043,11 +767,12 @@ impl CoachEngine {
                     && should_auto_retry_provider_error(&err, attempt_saw_first_token)
                 {
                     if let Some(backoff) = retry_budget.next_transient_backoff() {
-                        retry_budget.consume_retry();
-                        if !sleep_backoff_cancellable(backoff, &cancel).await {
-                            return;
+                        if retry_budget.consume_retry() {
+                            if !sleep_backoff_cancellable(backoff, &cancel).await {
+                                return;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
                 break Some(err);

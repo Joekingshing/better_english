@@ -532,6 +532,11 @@ fn send_chunk(io: &SharedIo, session_id: &str, text: &str) {
 }
 
 fn main() {
+    if env::args().nth(1).as_deref() == Some("--version") {
+        println!("agy 1.6.3-test");
+        return;
+    }
+
     let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("fake-agy"));
     let scenario_path = sidecar_path(&exe, ".scenario.json");
     let audit_path = sidecar_path(&exe, ".audit.jsonl");

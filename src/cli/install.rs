@@ -32,7 +32,6 @@ pub fn cmd_install(keys: bool, no_keys: bool, yes: bool) -> Result<()> {
         app_home: app_home.clone(),
         coach_home,
         binary_path,
-        no_keys: keys_mode == KeysInstallMode::Skip,
     };
 
     let runner = SystemHerdrAppRunner;

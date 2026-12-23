@@ -178,8 +178,6 @@ pub enum ResolvedBackend {
         model: String,
         reason: String,
         hint: String,
-        /// Reserved for legacy compatibility (false for missing `agy`).
-        is_default_auto: bool,
     },
 }
 
@@ -602,7 +600,6 @@ fn resolve_parsed_config(
                 model: String::new(),
                 reason,
                 hint: "Install Antigravity CLI (`agy`), set [backends.antigravity].binary_path, or run `herdr-coach use <backend>`.".to_string(),
-                is_default_auto: false,
             },
             lookup,
             timeouts,
@@ -755,7 +752,6 @@ pub fn load_coach_config(coach_home: &Path) -> LoadedCoachConfig {
                     model: String::new(),
                     reason: format!("Failed to read config.toml: {err}"),
                     hint: "Check permissions on config.toml.".to_string(),
-                    is_default_auto: false,
                 },
                 lookup: LookupConfig::default(),
                 timeouts: TimeoutConfig::default(),
@@ -785,7 +781,6 @@ pub fn load_coach_config_with_discovery(
                 model: String::new(),
                 reason: err_msg.clone(),
                 hint: "Fix syntax or schema errors in config.toml.".to_string(),
-                is_default_auto: false,
             },
             lookup: LookupConfig::default(),
             timeouts: TimeoutConfig::default(),
@@ -865,21 +860,10 @@ pub fn check_backend_readiness(coach_home: &Path, backend: &ResolvedBackend) -> 
                 },
             }
         }
-        ResolvedBackend::Unconfigured {
-            is_default_auto,
-            reason,
-            hint,
-            ..
-        } => {
-            if *is_default_auto {
-                BackendReadiness::Ready
-            } else {
-                BackendReadiness::MissingPrereq {
-                    message: reason.clone(),
-                    hint: hint.clone(),
-                }
-            }
-        }
+        ResolvedBackend::Unconfigured { reason, hint, .. } => BackendReadiness::MissingPrereq {
+            message: reason.clone(),
+            hint: hint.clone(),
+        },
     }
 }
 
@@ -933,24 +917,7 @@ pub fn update_backend_in_config_toml(
     // Strictly validate the resulting config BEFORE writing to disk.
     let validated = parse_coach_config_strict(&updated_text).map_err(|e| anyhow!(e))?;
 
-    std::fs::create_dir_all(coach_home)
-        .with_context(|| format!("create directory {}", coach_home.display()))?;
-    let mut nonce = [0u8; 4];
-    let _ = getrandom::getrandom(&mut nonce);
-    let tmp = coach_home.join(format!(
-        "config.toml.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
-        std::process::id(),
-        nonce[0],
-        nonce[1],
-        nonce[2],
-        nonce[3]
-    ));
-    std::fs::write(&tmp, updated_text.as_bytes())
-        .with_context(|| format!("write temp config {}", tmp.display()))?;
-    if let Err(err) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("atomically replace {}", path.display()));
-    }
+    crate::daemon::runtime::atomic_write_file(&path, updated_text.as_bytes())?;
 
     Ok(validated)
 }

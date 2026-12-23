@@ -9,6 +9,7 @@ use crate::config::secrets::{mask_secret, resolve_backend_secret, SecretSource};
 use crate::config::state::PersistedState;
 use crate::config::{resolve_app_home, resolve_coach_home};
 use crate::daemon::update_check::is_version_older;
+use crate::daemon::{reset_daemon_circuit_breaker, DaemonCircuitReset};
 use crate::engine::lookup::{build_selection_lookup_user_message, selection_lookup_schema};
 use crate::engine::prompt::SYSTEM_PROMPT_V1;
 use crate::herdr::layout::sha256_hex;
@@ -205,7 +206,10 @@ async fn run_doctor_checks(
     // 6. Windows WSL interop reachability
     check_wsl_interop(app_home, parsed_install_js.as_ref(), &mut checks).await;
 
-    // 7. config.toml schema
+    // 7. Running Companion Daemon & ACP circuit breaker reset
+    check_running_daemon(coach_home, &mut checks).await;
+
+    // 8. config.toml schema
     let loaded_config = check_config_schema(coach_home, &mut checks);
 
     // 8. Credential presence & 9. Backend binary/endpoint reachability (zero-quota)
@@ -587,6 +591,11 @@ async fn check_wsl_interop(
         }
         cmd.args(["--", wsl_bin, "--version"]);
         cmd.kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
             Ok(Ok(out)) if out.status.success() => {
@@ -629,6 +638,36 @@ async fn check_wsl_interop(
                     "Ensure WSL is responsive (`wsl --status`) and `[interop] enabled=true` in `/etc/wsl.conf`.",
                 ));
             }
+        }
+    }
+}
+
+async fn check_running_daemon(coach_home: &Path, checks: &mut Vec<DoctorCheck>) {
+    match reset_daemon_circuit_breaker(coach_home).await {
+        DaemonCircuitReset::Reset { was_open: true } => {
+            checks.push(DoctorCheck::ok(
+                "Companion Daemon",
+                "Running daemon reachable; reset open ACP circuit breaker",
+            ));
+        }
+        DaemonCircuitReset::Reset { was_open: false } => {
+            checks.push(DoctorCheck::ok(
+                "Companion Daemon",
+                "Running daemon reachable (ACP circuit breaker healthy)",
+            ));
+        }
+        DaemonCircuitReset::NotRunning => {
+            checks.push(DoctorCheck::skip(
+                "Companion Daemon",
+                "Not currently running (started on demand by Herdr)",
+            ));
+        }
+        DaemonCircuitReset::Unreachable(reason) => {
+            checks.push(DoctorCheck::warn(
+                "Companion Daemon",
+                format!("Could not contact running daemon: {reason}"),
+                "Run `herdr-coach sync` or restart Herdr if protocol mismatch persists.",
+            ));
         }
     }
 }
@@ -777,6 +816,11 @@ async fn check_backend_reachability(
             };
             let mut cmd = AsyncCommand::new(&bin);
             cmd.arg("--version").kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
             match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
                 Ok(Ok(out)) if out.status.success() => {
                     let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -981,6 +1025,7 @@ async fn run_live_probe(
         json_schema_name: "selection_lookup_v1",
         json_schema: selection_lookup_schema(),
         total_deadline: Some(started + Duration::from_millis(loaded.timeouts.total_ms)),
+        retry_budget: None,
     };
 
     let (chunk_tx, mut chunk_rx) = mpsc::channel::<String>(32);
