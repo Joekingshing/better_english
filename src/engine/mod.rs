@@ -46,6 +46,18 @@ impl CoachEngine {
         }
     }
 
+    pub async fn warm_up(&self) {
+        if let Some(provider) = self.provider.as_ref() {
+            provider.warm_up().await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(provider) = self.provider.as_ref() {
+            provider.shutdown().await;
+        }
+    }
+
     /// Runs Prompt Coaching for `draft`, streaming typed `coach.*` frames onto `event_tx`.
     /// Leaves clean seams for Ticket #18 (Tier-1/2/3 masking & verification) and Ticket #22 (LRU cache).
     pub async fn coach_prompt(

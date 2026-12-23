@@ -893,6 +893,7 @@ impl CoachEngine {
         };
 
         let mut last_error: Option<ProviderError> = None;
+        let mut emitted_any_stream_frame = false;
 
         for attempt in 0..max_attempts {
             if cancel.is_cancelled() {
@@ -919,6 +920,7 @@ impl CoachEngine {
             });
 
             let mut parser = IncrementalLookupParser::new(allow_ipa);
+            let suppress_stream_events = emitted_any_stream_frame;
             let mut ttft_ms: Option<u64> = None;
 
             while let Some(chunk) = chunk_rx.recv().await {
@@ -930,6 +932,9 @@ impl CoachEngine {
                     ttft_ms = Some(started.elapsed().as_millis() as u64);
                 }
                 let events = parser.push_chunk(&chunk);
+                if suppress_stream_events {
+                    continue;
+                }
                 for ev in events {
                     if cancel.is_cancelled() {
                         provider_task.abort();
@@ -961,6 +966,7 @@ impl CoachEngine {
                             zh: gloss.zh,
                         },
                     };
+                    emitted_any_stream_frame = true;
                     if event_tx.send(frame).await.is_err() {
                         provider_task.abort();
                         return;
