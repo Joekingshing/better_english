@@ -1,0 +1,218 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: herdr-coach
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin: herdr-coach.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin: herdr-coach
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          tag_ver="${tag#v}"
+          cargo_ver="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+          if [ "$tag_ver" != "$cargo_ver" ]; then
+            echo "Tag ${tag} does not match Cargo.toml version ${cargo_ver}" >&2
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mods/package-lock.json
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # Strict embedded-mod build order on every target before cargo build --release
+      - name: Build, type-check, and test Herdr mods
+        run: |
+          npm --prefix mods ci
+          npm --prefix mods run build
+          npm --prefix mods run typecheck
+          npm --prefix mods test
+
+      - name: Build unsigned v1 release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package release archive (Unix)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          archive="herdr-coach-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
+          tar -czf "dist/${archive}" -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}"
+
+      - name: Package release archive (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $archive = "herdr-coach-$($env:GITHUB_REF_NAME)-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target\${{ matrix.target }}\release\${{ matrix.bin }}" -DestinationPath "dist\$archive" -Force
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/herdr-coach-*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release & Attestations
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built target archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum herdr-coach-*.tar.gz herdr-coach-*.zip | sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Generate GitHub Build Provenance Attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/herdr-coach-*.tar.gz
+            dist/herdr-coach-*.zip
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          gh release create "$tag" \
+            dist/herdr-coach-*.tar.gz \
+            dist/herdr-coach-*.zip \
+            dist/SHA256SUMS \
+            --title "herdr-coach ${tag}" \
+            --generate-notes
+
+      - name: Render and syntax-check Homebrew formula (Formula/herdr-coach.rb)
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          darwin_archive="herdr-coach-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz"
+          darwin_sha="$(awk -v name="$darwin_archive" '$2 == name { print $1; exit }' dist/SHA256SUMS)"
+          if [ -z "$darwin_sha" ]; then
+            echo "Missing SHA256 entry for ${darwin_archive}" >&2
+            exit 1
+          fi
+          mkdir -p rendered-homebrew/Formula
+          sed \
+            -e "s/{{VERSION}}/${version}/g" \
+            -e "s/{{SHA256_DARWIN_ARM64}}/${darwin_sha}/g" \
+            packaging/homebrew/herdr-coach.rb.tmpl > rendered-homebrew/Formula/herdr-coach.rb
+          ruby -c rendered-homebrew/Formula/herdr-coach.rb
+          cat rendered-homebrew/Formula/herdr-coach.rb
+
+      - name: Upload rendered Homebrew formula artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: rendered-homebrew/Formula/herdr-coach.rb
+          if-no-files-found: error
+
+  homebrew-tap:
+    name: Update joekingshing/tap Homebrew Formula
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download rendered Homebrew formula
+        uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula
+          path: rendered-homebrew
+
+      - name: Update Joekingshing/homebrew-tap Formula/herdr-coach.rb
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            {
+              echo "### Homebrew tap bump ready (manual fallback)"
+              echo ""
+              echo "\`HOMEBREW_TAP_TOKEN\` secret is not configured; rendered \`Formula/herdr-coach.rb\` is attached as the \`homebrew-formula\` workflow artifact."
+              echo "Configure \`HOMEBREW_TAP_TOKEN\` (write access to \`Joekingshing/homebrew-tap\`) to automate future bumps."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Joekingshing/homebrew-tap.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp rendered-homebrew/herdr-coach.rb tap-repo/Formula/herdr-coach.rb
+          cd tap-repo
+          ruby -c Formula/herdr-coach.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/herdr-coach.rb
+          if git diff --cached --quiet; then
+            echo "Formula/herdr-coach.rb is already up to date for v${version}."
+            exit 0
+          fi
+          git commit -m "herdr-coach ${version}"
+          git push origin HEAD
