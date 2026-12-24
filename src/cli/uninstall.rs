@@ -426,8 +426,9 @@ fn schedule_windows_deferred_delete(script_bin: &Path) {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    crate::daemon::disable_windows_std_handle_inherit();
     const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     let bin_str = script_bin.display().to_string();
     let dir_str = script_bin
@@ -445,7 +446,7 @@ fn schedule_windows_deferred_delete(script_bin: &Path) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn();
 }
 

@@ -538,7 +538,7 @@ fn github_actions_workflows_satisfy_ci_release_and_herdr_drift_contracts() {
     let drift = std::fs::read_to_string(&drift_path).unwrap();
 
     // 1. CI matrix + strict embedded-mod build order
-    for runner in ["macos-14", "windows-latest", "ubuntu-latest"] {
+    for runner in ["macos-15", "windows-latest", "ubuntu-latest"] {
         assert!(ci.contains(runner), "ci.yml must include runner {runner}");
     }
     let idx_mod_build = ci

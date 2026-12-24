@@ -1698,7 +1698,7 @@ async fn homebrew_symlink_preserved_in_install_js_and_binary_upgrade_auto_syncs_
     // Invoking the stable HOST_BIN recorded in install.js MUST still work after Cellar 0.1.0 is gone,
     // and MUST automatically sync mods + unedited layout!
     let ensure1 = Command::new(&host_bin)
-        .args(["ensure", "--idle-grace-ms", "250"])
+        .args(["ensure", "--idle-grace-ms", "600"])
         .env("HERDR_APP_HOME", &app_home)
         .env("HERDR_COACH_HOME", &coach_home)
         .env("HERDR_APP_BIN", &fake_herdr)
@@ -1765,7 +1765,7 @@ async fn homebrew_symlink_preserved_in_install_js_and_binary_upgrade_auto_syncs_
     .unwrap();
 
     let ensure2 = Command::new(&host_bin)
-        .args(["ensure", "--idle-grace-ms", "250"])
+        .args(["ensure", "--idle-grace-ms", "600"])
         .env("HERDR_APP_HOME", &app_home)
         .env("HERDR_COACH_HOME", &coach_home)
         .env("HERDR_APP_BIN", &fake_herdr)
@@ -1775,7 +1775,12 @@ async fn homebrew_symlink_preserved_in_install_js_and_binary_upgrade_auto_syncs_
         .stderr(Stdio::piped())
         .output()
         .unwrap();
-    assert!(ensure2.status.success());
+    assert!(
+        ensure2.status.success(),
+        "ensure2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ensure2.stdout),
+        String::from_utf8_lossy(&ensure2.stderr)
+    );
 
     assert_eq!(
         std::fs::read(app_home.join("mods/coach-composer/main.js")).unwrap(),

@@ -119,7 +119,8 @@ pub fn parse_install_js(content: &str) -> ParsedInstallJs {
 /// Reads Herdr's `<appHome>/settings.json` `"wsl"` setting (either distro name string or bool).
 pub fn read_herdr_wsl_setting(app_home: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(app_home.join("settings.json")).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
     match val.get("wsl") {
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         Some(serde_json::Value::Bool(true)) => Some(String::new()),
@@ -1114,6 +1115,16 @@ export const WSL_BIN = "/mnt/c/Users/dev/herdr-coach.exe";
         assert_eq!(
             read_herdr_wsl_setting(dir.path()).as_deref(),
             Some("Ubuntu-24.04")
+        );
+
+        std::fs::write(
+            dir.path().join("settings.json"),
+            "\u{feff}{\"wsl\":\"Ubuntu-22.04\"}",
+        )
+        .unwrap();
+        assert_eq!(
+            read_herdr_wsl_setting(dir.path()).as_deref(),
+            Some("Ubuntu-22.04")
         );
 
         std::fs::write(dir.path().join("settings.json"), r#"{"wsl":false}"#).unwrap();

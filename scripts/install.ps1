@@ -257,8 +257,12 @@ param(
         $stagedBin = $null
         if ($assetName.ToLowerInvariant().EndsWith(".zip")) {
             $extractDir = Join-Path $tmpDir "extract"
+            if (Test-Path -LiteralPath $extractDir) {
+                Remove-Item -LiteralPath $extractDir -Recurse -Force
+            }
             New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
-            Expand-Archive -LiteralPath $assetPath -DestinationPath $extractDir -Force
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($assetPath, $extractDir)
             $found = Get-ChildItem -Path $extractDir -Recurse -File -Filter "herdr-coach.exe" | Select-Object -First 1
             if ($null -eq $found) {
                 Fail "archive '$assetName' did not contain herdr-coach.exe."

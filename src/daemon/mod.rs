@@ -217,9 +217,16 @@ fn spawn_detached_daemon(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Clear inherit flags on our caller-provided stdio pipes so the detached
+        // daemon never keeps parent `exec()` / `spawnSync()` / `Command::output()`
+        // stdout/stderr pipes open until `idle_grace` elapses.
+        disable_windows_std_handle_inherit();
+        // Per Win32 docs, CREATE_NO_WINDOW is ignored with DETACHED_PROCESS; pair
+        // DETACHED_PROCESS with CREATE_NEW_PROCESS_GROUP so console events cannot
+        // terminate the background daemon.
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
     let child = cmd.spawn().with_context(|| {
@@ -406,6 +413,24 @@ pub async fn stop_running_daemon(coach_home: &Path) -> bool {
     true
 }
 
+#[cfg(windows)]
+pub(crate) fn disable_windows_std_handle_inherit() {
+    use windows_sys::Win32::Foundation::{
+        SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for std_handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe {
+            let handle = GetStdHandle(std_handle);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
 async fn wait_for_termination_signal() {
     #[cfg(unix)]
     {
@@ -424,6 +449,10 @@ async fn wait_for_termination_signal() {
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        // Detached consoleless Windows processes can fail to register a Ctrl-C handler;
+        // never treat that error as a shutdown request.
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }

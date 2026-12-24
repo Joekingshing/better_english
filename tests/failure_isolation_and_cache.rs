@@ -1741,9 +1741,16 @@ async fn never_auto_retries_auth_quota_404_or_loopback_conn_refused_and_emits_4_
             }
             other => panic!("expected local server not running error, got {other:?}"),
         }
-        // Must fail fast without 300-500ms retry sleep
+        // Must fail fast without 300-500ms retry sleep.
+        // Windows loopback TCP SYN retries take ~2s before returning WSAECONNREFUSED (10061),
+        // whereas an auto-retry would take >4s.
+        let max_elapsed = if cfg!(windows) {
+            Duration::from_millis(2800)
+        } else {
+            Duration::from_millis(250)
+        };
         assert!(
-            t0.elapsed() < Duration::from_millis(250),
+            t0.elapsed() < max_elapsed,
             "connection refused on 127.0.0.1 should fail fast without auto-retry: {:?}",
             t0.elapsed()
         );

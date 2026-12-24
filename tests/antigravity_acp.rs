@@ -80,6 +80,7 @@ fn discovers_agy_in_strict_order_binary_path_then_path_then_os_defaults_without_
     assert_eq!(discover_agy_binary_with(None, &env_all), Some(path_bin));
 
     // 3. Without PATH match, OS default install paths are checked in exact spec order.
+    #[cfg(any(target_os = "macos", windows))]
     let env_no_path = AgyDiscoveryEnv {
         path_dirs: vec![sandbox.path().join("empty-path")],
         home_dir: Some(fake_home.clone()),

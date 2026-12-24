@@ -959,11 +959,11 @@ api_key_env = "HERDR_COACH_MISSING_SWITCH_KEY_21"
             ..
         } = recv_frame_within(&mut ws1, Duration::from_secs(3)).await
         {
-            if health == DaemonHealth::Warning && config_warning.is_some() {
-                assert!(config_warning
-                    .unwrap()
-                    .contains("totally-unknown-backend"));
-                break;
+            if health == DaemonHealth::Warning {
+                if let Some(warning) = config_warning {
+                    assert!(warning.contains("totally-unknown-backend"));
+                    break;
+                }
             }
         }
     }
