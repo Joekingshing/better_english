@@ -577,13 +577,11 @@ fn is_structured_log_line(t: &str) -> bool {
     }
 
     // Key-value structured logs: `ts=... level=...` or `time=... msg=...`
-    if (t.starts_with("ts=") || t.starts_with("time=") || t.starts_with("timestamp=") || t.starts_with("level="))
+    (t.starts_with("ts=")
+        || t.starts_with("time=")
+        || t.starts_with("timestamp=")
+        || t.starts_with("level="))
         && (t.contains(" level=") || t.contains(" msg="))
-    {
-        return true;
-    }
-
-    false
 }
 
 // ============================================================================

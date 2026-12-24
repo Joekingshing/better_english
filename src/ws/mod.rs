@@ -2,7 +2,8 @@ pub mod protocol;
 
 use crate::assets::{DAEMON_VERSION, MIN_HERDR_VERSION, PROTOCOL_VERSION};
 use crate::config::coach_config::{
-    load_coach_config, load_coach_config_strict, update_backend_in_config_toml, LoadedCoachConfig,
+    config_path, load_coach_config, load_coach_config_strict, update_backend_in_config_toml,
+    LoadedCoachConfig,
 };
 use crate::config::secrets::secrets_path;
 use crate::config::state::{PersistedState, UiState};
@@ -61,6 +62,7 @@ struct SharedHub {
     state: Mutex<PersistedState>,
     status: Mutex<DaemonStatus>,
     active_config: Mutex<LoadedCoachConfig>,
+    last_config_bytes: Mutex<Option<Vec<u8>>>,
     last_secrets_bytes: Mutex<Option<Vec<u8>>>,
     engine: RwLock<Arc<CoachEngine>>,
     acp_health_task: Mutex<Option<JoinHandle<()>>>,
@@ -78,6 +80,10 @@ impl Drop for SharedHub {
             }
         }
     }
+}
+
+fn read_config_bytes(coach_home: &std::path::Path) -> Option<Vec<u8>> {
+    std::fs::read(config_path(coach_home)).ok()
 }
 
 fn read_secrets_bytes(coach_home: &std::path::Path) -> Option<Vec<u8>> {
@@ -123,6 +129,7 @@ impl SharedHub {
             persisted.lookup_paused,
             badges,
         );
+        let config_bytes = read_config_bytes(&config.coach_home);
         let secrets_bytes = read_secrets_bytes(&config.coach_home);
 
         let (broadcast_tx, _) = broadcast::channel(64);
@@ -133,6 +140,7 @@ impl SharedHub {
             state: Mutex::new(persisted),
             status: Mutex::new(status),
             active_config: Mutex::new(loaded),
+            last_config_bytes: Mutex::new(config_bytes),
             last_secrets_bytes: Mutex::new(secrets_bytes),
             engine: RwLock::new(built.engine),
             acp_health_task: Mutex::new(None),
@@ -276,6 +284,7 @@ impl SharedHub {
         new_cfg: LoadedCoachConfig,
         force_broadcast: bool,
     ) {
+        let new_config_bytes = read_config_bytes(&self.coach_home);
         let new_secrets_bytes = read_secrets_bytes(&self.coach_home);
         let circuit_open = self.current_engine().is_circuit_breaker_open();
 
@@ -292,6 +301,10 @@ impl SharedHub {
                 && !circuit_open
         };
         if unchanged && !force_broadcast {
+            *self
+                .last_config_bytes
+                .lock()
+                .expect("last_config_bytes poisoned") = new_config_bytes;
             return;
         }
 
@@ -317,6 +330,10 @@ impl SharedHub {
         };
         *self.active_config.lock().expect("active_config poisoned") = new_cfg;
         *self
+            .last_config_bytes
+            .lock()
+            .expect("last_config_bytes poisoned") = new_config_bytes;
+        *self
             .last_secrets_bytes
             .lock()
             .expect("last_secrets_bytes poisoned") = new_secrets_bytes;
@@ -340,9 +357,31 @@ impl SharedHub {
     fn reload_from_disk(self: &Arc<Self>) {
         match load_coach_config_strict(&self.coach_home) {
             Ok(valid_cfg) => {
-                // Always clear in-memory LRU caches on config hot-reload, even when
-                // effective config values are unchanged (e.g. file touch / comment edit).
-                self.current_engine().clear_caches();
+                let new_config_bytes = read_config_bytes(&self.coach_home);
+                let new_secrets_bytes = read_secrets_bytes(&self.coach_home);
+                let bytes_changed = {
+                    let prev_cfg = self
+                        .last_config_bytes
+                        .lock()
+                        .expect("last_config_bytes poisoned");
+                    let prev_sec = self
+                        .last_secrets_bytes
+                        .lock()
+                        .expect("last_secrets_bytes poisoned");
+                    *prev_cfg != new_config_bytes || *prev_sec != new_secrets_bytes
+                };
+                let had_warning = self
+                    .status
+                    .lock()
+                    .expect("status lock poisoned")
+                    .config_warning
+                    .is_some();
+                // Clear in-memory LRU caches on real config/secrets edits (including comment
+                // edits) or warning recovery, while ignoring delayed FSEvents replays of
+                // unchanged initial files (e.g. macOS).
+                if bytes_changed || had_warning {
+                    self.current_engine().clear_caches();
+                }
                 self.swap_to_validated_config(valid_cfg, false);
             }
             Err(err_msg) => {
